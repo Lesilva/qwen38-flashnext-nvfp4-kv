@@ -14,6 +14,14 @@ release's sources with the changes shown in patches/pennyroyal-<version>/.
 New files in this repository: python/sglang/srt/layers/attention/qsa/nvfp4_kv.py,
 python/sglang/kernels/ops/gemm/hillclimb_wide_gemm.py,
 python/sglang/srt/layers/hillclimb_hc_wide.py,
-python/sglang/kernels/ops/elementwise/mc_topk.py and mc_topk.cuh, and the tests/.
+python/sglang/kernels/ops/elementwise/mc_topk.py and mc_topk.cuh, and the tests/
+(including tests/test_qsa_mqa_fused.py).
 mc_topk.cuh uses the same order-preserving float-to-uint32 key transform as
 SGLang's fast_topk.cuh.
+
+extras/qfuse/csrc/qf_moe.cu is a modified copy of serve/qwenfast/qf_moe.cu from
+  SSHdotCodes/qwen-3.8-flash-next-pro6000 (https://github.com/SSHdotCodes/qwen-3.8-flash-next-pro6000), commit b19f075
+  Copyright 2026 SSHdotCodes contributors, licensed under the Apache License 2.0.
+The change (persistent scratch allocated by nvfp4_moe_prealloc) is marked in the file.
+
+extras/qfuse/qfuse/snapshots/ holds verbatim excerpts of Pennyroyal 3.1.5 sources, used to diff upgrades.

@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Print read-only `-v` mounts for the overlay, to paste into your own `docker run`
 # on top of the stock Pennyroyal image of the same version (no image build needed). Usage:
-#   ./examples/overlay-mounts.sh [--penny 3.1.5|3.1.1|3.0.1|2.5.3] [--with-pingpong-fix] [--with-splitk] [--with-recoverssm-budget] [--with-wide-verify]
-# --with-wide-verify (3.1.5 only) also prints the four env flags that turn its paths on.
+#   ./examples/overlay-mounts.sh [--penny 3.1.5|3.1.1|3.0.1|2.5.3] [--with-pingpong-fix] [--with-splitk] [--with-recoverssm-budget] [--with-wide-verify] [--with-mqa-fused]
+# --with-wide-verify and --with-mqa-fused (3.1.5 only) also print the env flags that turn their paths on.
 # --with-recoverssm-budget exists for 2.5.3 only; 3.0 ships the upstream fix.
 set -euo pipefail
-PENNY=3.1.5; PINGPONG=0; BUDGET=0; SPLITK=0; WIDE=0
+PENNY=3.1.5; PINGPONG=0; BUDGET=0; SPLITK=0; WIDE=0; MQA_FUSED=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --penny) PENNY="$2"; shift ;;
@@ -13,6 +13,7 @@ while [ $# -gt 0 ]; do
     --with-splitk) SPLITK=1 ;;
     --with-recoverssm-budget) BUDGET=1 ;;
     --with-wide-verify) WIDE=1 ;;
+    --with-mqa-fused) MQA_FUSED=1 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
   shift
@@ -25,6 +26,9 @@ fi
 if [ "$WIDE" = 1 ] && [ ! -d "$ROOT/optional-wide-verify" ]; then
   echo "optional-wide-verify is only shipped for Pennyroyal 3.1.5" >&2; exit 2
 fi
+if [ "$MQA_FUSED" = 1 ] && [ ! -d "$ROOT/optional-qsa-mqa-fused" ]; then
+  echo "optional-qsa-mqa-fused is only shipped for Pennyroyal 3.1.5" >&2; exit 2
+fi
 if [ "$BUDGET" = 1 ] && [ ! -d "$ROOT/optional-recoverssm-budget" ]; then
   echo "optional-recoverssm-budget is not needed (and not shipped) for Pennyroyal $PENNY" >&2; exit 2
 fi
@@ -36,6 +40,15 @@ emit() {  # emit <set>: one mount per file in that set
     if [ "$1" = nvfp4-kv ] && [ "$BUDGET" = 1 ] && [ "$rel" = python/sglang/srt/mem_cache/kv_cache_configurator.py ]; then
       continue
     fi
+    # optional-qsa-mqa-fused supersedes mqa.py (from splitk) and qsa_indexer.py (from wide-verify).
+    if [ "$MQA_FUSED" = 1 ]; then
+      if [ "$1" = optional-qsa-indexer-splitk ] && [ "$rel" = python/sglang/srt/layers/attention/qsa/mqa.py ]; then
+        continue
+      fi
+      if [ "$1" = optional-wide-verify ] && [ "$rel" = python/sglang/srt/layers/attention/qsa/qsa_indexer.py ]; then
+        continue
+      fi
+    fi
     printf -- '-v %q:/opt/pennyroyal/%s:ro \\\n' "$f" "$rel"
   done
 }
@@ -44,7 +57,9 @@ emit nvfp4-kv
 [ "$SPLITK" = 1 ] && emit optional-qsa-indexer-splitk
 [ "$BUDGET" = 1 ] && emit optional-recoverssm-budget
 [ "$WIDE" = 1 ] && emit optional-wide-verify
+[ "$MQA_FUSED" = 1 ] && emit optional-qsa-mqa-fused
 if [ "$WIDE" = 1 ]; then
   for v in QWEN_C_MC_TOPK QWEN_EP_HC_WIDE QWEN_I_WIDE_LMHEAD QWEN_J_WIDE_FP8LIN; do echo "-e $v=1 \\"; done
 fi
+[ "$MQA_FUSED" = 1 ] && echo "-e QWEN_P_MQA_FUSED=1 \\"
 echo "-e SGLANG_QSA_NVFP4_KV=1 \\"

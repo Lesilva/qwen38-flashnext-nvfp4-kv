@@ -59,6 +59,8 @@ Only two kernels grow: the QSA index top-k (0.016 → 0.517 ms per round) and th
 
 I replaced the expert MoE with a single-kernel implementation and two small BF16 GEMMs with a custom GEMV, loaded out of tree. Result: −4.1% step period at 1 stream and nothing at 2+ streams (benchmark geomean 1.048 at 1 stream, 1.001 at 2–16 streams). The GEMV did not help because of the shared bandwidth above. That is below my adoption bar, so it is not in production and not in this repository.
 
+*(Update 2026-11-29: Once the concurrency cliff in §10 was removed and the single-stream bar was evaluated by targeted concurrency + full KLD verification, `moe` (`extras/qfuse/`) together with `SGLANG_TRITON_PDL=1`, `FLASHINFER_GDN_WY_STRIDED_QKV=1`, `SGLANG_QSA_META_PAGE_PARALLEL=1`, and `optional-qsa-mqa-fused` was served and promoted to production on 2026-11-29. See [results.md §11](results.md).)*
+
 ## Limits
 
 - One GPU, one checkpoint, one configuration.

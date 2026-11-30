@@ -17,6 +17,9 @@ docker run -d --name qwen38-nvfp4-kv \
   -e SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1 \
   -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
   -e FLASHINFER_GDN_FP16_ACCUM_MMA=1 \
+  -e SGLANG_TRITON_PDL=1 \
+  -e FLASHINFER_GDN_WY_STRIDED_QKV=1 \
+  -e SGLANG_QSA_META_PAGE_PARALLEL=1 \
   -v "$MODEL_DIR":/models/nvfp4:ro \
   --entrypoint /opt/pennyroyal/.venv/bin/python \
   "$IMAGE" -m sglang.launch_server \
@@ -55,3 +58,6 @@ docker run -d --name qwen38-nvfp4-kv \
 #   --speculative-adaptive --speculative-adaptive-config <adaptive-next.json> for code-rewrite-heavy use.
 # - --ple-offload-embedding, --quantization modelopt_fp4, the online MXFP8 flag and the
 #   YaRN override are checkpoint-/goal-specific (we serve 512K via YaRN x2).
+# - Production also enables optional-wide-verify, optional-qsa-mqa-fused (see Dockerfile /
+#   overlay-mounts.sh) and extras/qfuse (QFUSE=on QFUSE_KERNELS=moe PYTHONPATH=/opt/qfuse/boot);
+#   with 96 GB VRAM + 1.5M KV pool and the 71 GiB checkpoint, min free VRAM stays ~3.0 GiB.

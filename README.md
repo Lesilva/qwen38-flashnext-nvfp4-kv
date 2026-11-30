@@ -19,6 +19,7 @@ Full numbers: [docs/results.md](docs/results.md). How it works: [docs/design.md]
 
 ## Status
 
+- **2026-11-29: `qfuse moe` + 3 env flags + `optional-qsa-mqa-fused` (3.1.5).** Added single-kernel W4A4 MoE (`extras/qfuse/` `QFUSE_KERNELS=moe`, verified on all 49 FP4 MoE layers including the MTP layer; paired KLD against W4A16/BF16 improved from 0.0377 to 0.0361), three zero-cost env flags (`SGLANG_TRITON_PDL=1`, `FLASHINFER_GDN_WY_STRIDED_QKV=1`, `SGLANG_QSA_META_PAGE_PARALLEL=1`), and `optional-qsa-mqa-fused` (fuses `/ Scale` into prefill MQA and skips zero-fill/mask before `fast_topk`, bit-exact logits). **On one PRO 6000 (vs 2026-11-24 production): single-stream step time 9.95 → 9.22 ms (+8.0%), C1 benchmark geomean 1.117 (+7.8–15.5%), C2 1.076, overall 32-case geomean 1.036 (min 0.988), 490K three-needle TTFT 52.1 → 51.03 s, full suite passed.** In production since 2026-11-29. Details: [docs/results.md §11](docs/results.md#11-single-stream-decode--prefill-fusion-qfuse-moe--env-flags--optional-qsa-mqa-fused-pennyroyal-315-production-since-2026-11-29).
 - **2026-11-24: `optional-wide-verify` (3.1.5).** Keeps Penny's ≤16-row fast paths (dense FP8 W8A16, HC MIX2, FP8 lm_head) working up to 64 rows, so NEXTN verify at 5–16 streams stops falling onto slow fallbacks, and runs QSA decode top-k on many CTAs per row. **On one PRO 6000: +31–50% decode at 6–16 streams, 1–4 streams unchanged, +4.5% per stream at 230K context; 32-case geomean 1.186.** In production since 2026-11-24. Details: [docs/results.md §10](docs/results.md#10-wide-verify-fast-paths-pennyroyal-315-production-since-2026-11-24).
 - **Pennyroyal 3.1.5** (`ghcr.io/jpezzulli/sglang-rtxpro6000@sha256:6a10be9d…`): in production since 2026-11-05, full suite passed. Clean three-way merge from 3.1.1, hunks unchanged; decode, prefill, quality, long-context and headroom match 3.1.1 (decode geomean 1.005). The reason to move is correctness: 3.1.3 sizes the QSA pending index-key ring at 2 groups for fixed-W4 NEXTN (SGLang #46125), which is the configuration below. **If you run these sets with fixed 3-step / 4-token NEXTN on 3.1.1 or 3.0.1, upgrade** (see Limitations).
 - **Pennyroyal 3.1.1** (`…@sha256:f2a6a8ca…`): ran in production 2026-10-22 → 11-05, full suite passed; decode, prefill, quality, long-context and headroom match 3.0.1 (decode geomean 1.002). We use Penny's native NEXTN MTP, which remains Penny's maintained default in 3.1; DFlash2 is an optional, experimental profile there (see Limitations).
@@ -37,13 +38,15 @@ Full numbers: [docs/results.md](docs/results.md). How it works: [docs/design.md]
 | `optional-mamba-pingpong-fix` | optional, recommended with `--prefill-decode-interval` | `managers/scheduler.py`, `mem_cache/unified_radix_cache.py` | Fixes a scheduler crash (`Not enough space for mamba ping pong` / `Can not alloc mamba cache`) under mixed long/short agent load. (A) releases the COW-source lock on the early-return path of `cache_unfinished_req`. This part only takes effect with `SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK=true`. (B) adds a Mamba-slot admission check before batching. Upstream: sgl-project/sglang#34676, #39787. |
 | `optional-qsa-indexer-splitk` | optional (3.0.1 and later), **independent of NVFP4 KV** | `layers/attention/qsa/mqa.py` | Fixes CTA starvation in the QSA indexer's prefill MQA scoring. At long context the 128 MiB logits budget leaves ~8 CTAs per launch on 188 SMs. Key tiles are now split across CTAs, with the split chosen from the shapes (≈512 CTAs, ≥4 tiles each, no device sync). Logits are bit-identical (each one is still computed by exactly one CTA). Single-launch speedup is 1.6× at 8K and 8.5× at 480K. Served: 490K needle TTFT 66.5 → 52.3 s, 480K main-agent TTFT 74.8 → 61.6 s, decode unchanged. `SGLANG_QSA_MQA_SPLITK=1` disables it; an integer forces a split. The first use of each split value JIT-compiles a TileLang kernel (a one-off ~2 s stall). Keep `TILELANG_CACHE_DIR` on a persistent mount, or prewarm with `tests/test_qsa_mqa_splitk.py`. Idea credit: redashes1984 (fixed split=64). |
 | `optional-wide-verify` | optional, **3.1.5 only**, independent of NVFP4 KV | `models/qwen4_exp.py`, `kernels/ops/gemm/sm120_online_fp8.py`, `layers/hc_mix2_triton.py`, `layers/attention/qsa/qsa_indexer.py`, plus new `kernels/ops/gemm/hillclimb_wide_gemm.py`, `layers/hillclimb_hc_wide.py`, `kernels/ops/elementwise/mc_topk.{py,cuh}` | Fixes the 16-row cliff described above. Each path has its own env flag (`QWEN_J_WIDE_FP8LIN`, `QWEN_EP_HC_WIDE`, `QWEN_I_WIDE_LMHEAD`, `QWEN_C_MC_TOPK`; all off = stock code path) and logs one line when first used. `mc_topk.cuh` is JIT-compiled at first start. Tests: `tests/test_wide_verify.py` (no model, ~1 min). |
+| `optional-qsa-mqa-fused` | optional, **3.1.5 only**, independent of NVFP4 KV (builds on split-K + wide-verify) | `layers/attention/qsa/mqa.py`, `layers/attention/qsa/qsa_indexer.py` | Fuses `/ Scale` into the prefill MQA TileLang kernel and skips `torch.zeros` + mask kernel launch in `select_prefill_tokens` right before `fast_topk(512)` (which only reads `[row_starts, row_ends)`). Controlled by `QWEN_P_MQA_FUSED=1` (off = `0003`/`0004` behavior); bit-exact inside valid ranges (`max_logit_diff = 0.0`). Tests: `tests/test_qsa_mqa_fused.py`. |
+| `extras/qfuse` | optional, **3.1.5**, out-of-tree CUDA extension | `extras/qfuse/` (`QFUSE=on QFUSE_KERNELS=moe`) | Post-import loader wrapping `FlashInfer` CUTLASS W4A4 MoE for 1–8 rows (`qf_moe.cu`, from SSHdotCodes, Apache-2.0) with source SHA-256 contracts (`tools/check.py`) and startup verification against stock. Combined with the env flags and `optional-qsa-mqa-fused` in production since 2026-11-29 (+11.7% C1 benchmark). |
 | `optional-recoverssm-budget` | **2.5.3 only**, needed there for `--gdn-mtp-cache-mode none` | `mem_cache/kv_cache_configurator.py` | Correct memory budgeting for conv windows in RecoverSSM none mode. This file also contains the `nvfp4-kv` change and replaces that set's copy. Pennyroyal 3.0 ships an upstream fix (Penny #51), so 3.0.1 has no such set. |
 
 Each set comes in two forms:
 - `overlay/pennyroyal-<ver>/<set>/python/...`: complete replacement files, for bind mounts or `COPY`.
 - `patches/pennyroyal-<ver>/000N-*.patch`: unified diffs against that release's source root. Apply with `git apply` or `patch -p1` in numeric order; 0001 and 0002 also apply on their own.
 
-Available versions: `pennyroyal-3.1.5` (0001 NVFP4 KV, 0002 ping-pong fix, 0003 indexer split-K, 0004 wide-verify), `pennyroyal-3.1.1` and `pennyroyal-3.0.1` (0001–0003) and `pennyroyal-2.5.3` (0001, 0002, 0003 RecoverSSM budget).
+Available versions: `pennyroyal-3.1.5` (0001 NVFP4 KV, 0002 ping-pong fix, 0003 indexer split-K, 0004 wide-verify, 0005 qsa-mqa-fused), `pennyroyal-3.1.1` and `pennyroyal-3.0.1` (0001–0003) and `pennyroyal-2.5.3` (0001, 0002, 0003 RecoverSSM budget).
 
 ## Quick start
 
@@ -59,7 +62,7 @@ MODEL_DIR=/path/to/checkpoint ./examples/run-tested-config.sh
 **B. No build: bind-mount the overlay** into the stock Pennyroyal image of the same version (run it as `--user 0:0` or adjust ownership; 3.0 images default to user `penny`):
 
 ```bash
-./examples/overlay-mounts.sh --with-pingpong-fix --with-splitk --with-wide-verify  # 3.1.5
+./examples/overlay-mounts.sh --with-pingpong-fix --with-splitk --with-wide-verify --with-mqa-fused  # 3.1.5
 ./examples/overlay-mounts.sh --penny 3.1.1 --with-pingpong-fix --with-splitk
 ./examples/overlay-mounts.sh --penny 3.0.1 --with-pingpong-fix --with-splitk
 ./examples/overlay-mounts.sh --penny 2.5.3 --with-pingpong-fix --with-recoverssm-budget
@@ -94,14 +97,18 @@ What the tests check:
 - **T4** Prefix gather: bit-exact.
 - **T5** Timings.
 - `tests/test_qsa_mqa_splitk.py` (split-K set): bit-exact split vs no split at 8K–480K depth and on a packed batch, a check against the torch reference, and timing per depth. Running it with `/cache` mounted and `TILELANG_CACHE_DIR=/cache/tilelang` also pre-compiles the kernels.
+- `tests/test_qsa_mqa_fused.py` (`optional-qsa-mqa-fused`): bit-exactness of valid logits (`max_logit_diff = 0.0`) and top-512 index sets across causal/packed/empty ranges, split-K compatibility, and timing.
 
 Server log at startup should include `KV4: QSA NVFP4 KV enabled via SGLANG_QSA_NVFP4_KV=1`, and `/get_server_info` should report `"kv_cache_dtype": "nvfp4"`.
 
 ## Decode profile
 
-[docs/decode-profile.md](docs/decode-profile.md) shows where a decode step goes on this card (2026-11-14). About two thirds of a single-stream round is weight reads that already run near the card's memory bandwidth, the GPU is busy 97% of the time, and the scheduler issues a round in 1.16 ms. Kernel fusion on top of that gave −4.1% at 1 stream and nothing at 2+ streams, so I did not adopt it.
+[docs/decode-profile.md](docs/decode-profile.md) shows where a decode step goes on this card (2026-11-14). About two thirds of a single-stream round is weight reads that already run near the card's memory bandwidth, the GPU is busy 97% of the time, and the scheduler issues a round in 1.16 ms. On its own, `qfuse` `moe` (−4.1% at 1 stream) fell short of our whole-benchmark adoption bar; after removing the concurrency cliff ([§10](docs/results.md)) and completing a full 24-doc KLD measurement (`0.0377 -> 0.0361`), `extras/qfuse/` (`moe`) was promoted on 2026-11-29 together with three env flags (`SGLANG_TRITON_PDL`, `FLASHINFER_GDN_WY_STRIDED_QKV`, `SGLANG_QSA_META_PAGE_PARALLEL`) and `optional-qsa-mqa-fused` (+11.7% C1 benchmark; see [docs/results.md §11](docs/results.md)).
 
 ## Limitations
+
+- `extras/qfuse/` (`moe`) is compiled and verified against Pennyroyal 3.1.5 + the OrcaRouter NVFP4 checkpoint (`tools/check.py` enforces source SHA-256 contracts and startup layer self-checks against CUTLASS). It slightly shifts FP4/W4A4 rounding (`rel_l2 = 0.0045`); 24-doc KLD and paired NLL showed no regression ([results.md §11](docs/results.md)).
+- `optional-qsa-mqa-fused` skips zeroing/masking outside `[row_starts, row_ends)` only when `q.is_cuda` and `self.block_topk == 512`, assuming `fast_topk` is called immediately afterward and only reads `[row_starts, row_ends)`.
 
 - `optional-wide-verify` changes numerics at 17–64 rows (toward the ≤16-row path, see results §10) and was tuned and served only on this card, checkpoint and config (NEXTN 3 steps / 4 tokens, graph batch sizes 1,2,3,4,5,6,8,12,16). Its multi-CTA top-k shares one workspace per device, so it assumes QSA decode calls are not issued concurrently on two streams (true for this decode path).
 - Served and benchmarked with **all sets for that version together**. The sets touch independent code paths, but `nvfp4-kv` alone has not been run as a server yet.
@@ -169,6 +176,7 @@ Apache-2.0, same as SGLang and Pennyroyal. The overlay files are modified copies
 - overlay 是整文件替换，不要挂到其他版本上。
 
 - **可选（仅 3.1.5）：`optional-wide-verify`**（2026-11-24 起用于生产）。Penny 的三条快速路径（dense FP8 W8A16、HC MIX2、FP8 输出层）只支持 ≤16 行，而 NEXTN verify 是“4 × 并发”行，所以从 5 路起每步都会掉进慢路径。这组补丁把它们扩到 64 行，并把 QSA 解码 top-k 改成每行多 CTA。单卡 PRO 6000 上：6～16 路解码 +31～50%，1～4 路不变，23 万上下文单路每路 +4.5%；32 项几何均值 1.186。每项各有一个环境变量开关，见 [docs/results.md §10](docs/results.md)。
-- 解码耗时拆解（2026-11-14）：[docs/decode-profile.md](docs/decode-profile.md)。单路每步约三分之二的时间在读权重，已接近显存带宽，GPU 97% 的时间在忙。在此基础上做内核融合，单路只快 4.1%，2 路以上没有变化，所以没有采用。
+- **可选（仅 3.1.5）：`optional-qsa-mqa-fused` + `extras/qfuse` (`moe`) + 3 环境变量**（2026-11-29 起用于生产）。`extras/qfuse` 在 11-14 初测时单路 −4.1%、整体 1.007 未达全盘门槛；11-25 完成独立 KLD 对照（0.0377 → 0.0361，逐文档差不显著）并在 49 层 FP4 MoE 上验证通过。2026-11-29 连同 `SGLANG_TRITON_PDL=1`、`FLASHINFER_GDN_WY_STRIDED_QKV=1`、`SGLANG_QSA_META_PAGE_PARALLEL=1` 与无损的 `optional-qsa-mqa-fused`（`QWEN_P_MQA_FUSED=1`，跳过 `fast_topk` 前的冗余全零与 mask 内核，有效区间 `max_logit_diff = 0.0`）合并上线：单路每步耗时 9.95 → **9.22 ms**（+8.0%），C1 benchmark 几何均值 **+11.7%**、C2 **+7.6%**、32 项均值 **1.036**（最低 0.988），490K 首字 52.1 → **51.03 s**。见 [docs/results.md §11](docs/results.md)。
+- 解码耗时拆解（2026-11-14）：[docs/decode-profile.md](docs/decode-profile.md)。单路每步约三分之二的时间在读权重，已接近显存带宽，GPU 97% 的时间在忙。在此基础上叠加 `extras/qfuse`、`optional-qsa-mqa-fused` 与上述环境变量组合后已用于生产。
 
 完整测试数据见 [docs/results.md](docs/results.md)。

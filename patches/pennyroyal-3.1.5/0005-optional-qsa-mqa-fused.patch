@@ -1,0 +1,194 @@
+diff -ruN a/python/sglang/srt/layers/attention/qsa/mqa.py b/python/sglang/srt/layers/attention/qsa/mqa.py
+--- a/python/sglang/srt/layers/attention/qsa/mqa.py	2026-11-30 00:36:05
++++ b/python/sglang/srt/layers/attention/qsa/mqa.py	2026-11-30 00:36:05
+@@ -5,6 +5,7 @@
+ removed. Torch implementations are kept as the only fallback and reference.
+ """
+ 
++import logging
+ import math
+ import os
+ from typing import Optional
+@@ -190,6 +191,83 @@
+ 
+         return kernel
+ 
++    @tilelang.jit(
++        pass_configs={
++            tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: True,
++            tilelang.PassConfigKey.TL_DISABLE_TMA_LOWER: True,
++            tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True,
++        }
++    )
++    def _tilelang_qsa_mqa_prefill_fused_kernel(
++        heads: int,
++        head_dim: int,
++        block_n: int = 64,
++        block_q: int = 32,
++        num_stages: int = 3,
++        threads: int = 512,
++        split: int = 1,
++    ):
++        # Local (split-K + fused scale): same arithmetic as _tilelang_qsa_mqa_prefill_kernel,
++        # dividing by Scale on store (same as _tilelang_qsa_mqa_decode_kernel) and guarding
++        # col < keys so logits.div_() is eliminated.
++        rows = T.dynamic("rows")
++        keys = T.dynamic("keys")
++
++        @T.prim_func
++        def kernel(
++            Q: T.Tensor([rows * heads, head_dim], T.bfloat16),  # type: ignore
++            K: T.Tensor([keys, head_dim], T.bfloat16),  # type: ignore
++            Logits: T.Tensor([rows, keys], T.float32),  # type: ignore
++            Starts: T.Tensor([rows], T.int32),  # type: ignore
++            Ends: T.Tensor([rows], T.int32),  # type: ignore
++            Scale: T.float32,
++        ):
++            with T.Kernel(T.ceildiv(rows, block_q), split, threads=threads) as (
++                bx,
++                by,
++            ):
++                q_shared = T.alloc_shared([block_q * heads, head_dim], T.bfloat16)
++                k_shared = T.alloc_shared([block_n, head_dim], T.bfloat16)
++                scores = T.alloc_fragment([block_n, block_q * heads], T.float32)
++                scores_3d = T.reshape(scores, (block_n, block_q, heads))
++                reduced = T.alloc_fragment([block_n, block_q], T.float32)
++                row_base = bx * block_q
++                start_min = T.alloc_var(T.int32)
++                end_max = T.alloc_var(T.int32)
++                start_min = 2147483647
++                end_max = -2147483648
++                for qi in T.serial(block_q):
++                    start_min = T.min(start_min, T.min(Starts[row_base + qi], keys))
++                    end_max = T.max(end_max, T.min(Ends[row_base + qi], keys))
++
++                tiles = T.alloc_var(T.int32)
++                tile_lo = T.alloc_var(T.int32)
++                tile_hi = T.alloc_var(T.int32)
++                tiles = T.ceildiv(end_max - start_min, block_n)
++                tile_lo = tiles * by // split
++                tile_hi = tiles * (by + 1) // split
++                if tile_lo < tile_hi:
++                    T.copy(Q[row_base * heads, 0], q_shared)
++                    for ni in T.Pipelined(tile_hi - tile_lo, num_stages=num_stages):
++                        T.copy(K[start_min + (tile_lo + ni) * block_n, 0], k_shared)
++                        T.gemm(
++                            k_shared,
++                            q_shared,
++                            scores,
++                            transpose_B=True,
++                            clear_accum=True,
++                            policy=T.GemmWarpPolicy.FullCol,
++                        )
++                        for n, qi, head in T.Parallel(block_n, block_q, heads):
++                            scores_3d[n, qi, head] = T.max(scores_3d[n, qi, head], 0.0)
++                        T.reduce_sum(scores_3d, reduced, dim=-1, clear=True)
++                        for qi, n in T.Parallel(block_q, block_n):
++                            col = start_min + (tile_lo + ni) * block_n + n
++                            if col < keys:
++                                Logits[row_base + qi, col] = reduced[n, qi] / Scale
++
++        return kernel
++
+     @tilelang.jit
+     def _tilelang_qsa_mqa_mask_kernel(threads: int = 512, block_k: int = 4096):
+         rows = T.dynamic("rows")
+@@ -316,12 +394,25 @@
+     return split
+ 
+ 
++_MQA_FUSED_LOGGED = False
++
++
++def _mqa_prefill_fused_enabled() -> bool:
++    return os.environ.get("QWEN_P_MQA_FUSED", "0").lower() in (
++        "1",
++        "true",
++        "yes",
++        "on",
++    )
++
++
+ def tilelang_qsa_mqa_prefill(
+     q: torch.Tensor,
+     k: torch.Tensor,
+     row_starts: torch.Tensor,
+     row_ends: torch.Tensor,
+     score_scale: Optional[float] = None,
++    mask_outside: bool = True,
+ ) -> torch.Tensor:
+     """Validated TileLang packed prefill kernel with weights removed."""
+ 
+@@ -339,10 +430,14 @@
+     block_q = max(1, 128 // heads)
+     padding = (-rows) % block_q
+     padded_rows = rows + padding
++    fused = _mqa_prefill_fused_enabled()
+     # Allocate the padded output once. Appending even a few padding rows with
+     # torch.cat would allocate and copy the entire [rows, keys] FP32 matrix,
+     # temporarily doubling the dominant prefill buffer for long contexts.
+-    logits = torch.zeros((padded_rows, keys), dtype=torch.float32, device=q.device)
++    if fused and not mask_outside:
++        logits = torch.empty((padded_rows, keys), dtype=torch.float32, device=q.device)
++    else:
++        logits = torch.zeros((padded_rows, keys), dtype=torch.float32, device=q.device)
+     q_padded = q.to(torch.bfloat16).contiguous()
+     starts = row_starts.to(device=q.device, dtype=torch.int32).contiguous()
+     ends = row_ends.to(device=q.device, dtype=torch.int32).contiguous()
+@@ -352,6 +447,31 @@
+         ends = torch.cat([ends, ends[-1:].expand(padding)])
+ 
+     split = _qsa_mqa_prefill_split(padded_rows, keys, block_q)
++    if fused:
++        global _MQA_FUSED_LOGGED
++        if not _MQA_FUSED_LOGGED:
++            _MQA_FUSED_LOGGED = True
++            logging.getLogger(__name__).info(
++                "hillclimb P2 MQA prefill fused: rows=%d keys=%d mask_outside=%s",
++                rows,
++                keys,
++                mask_outside,
++            )
++        _tilelang_qsa_mqa_prefill_fused_kernel(
++            heads=heads, head_dim=head_dim, block_q=block_q, split=split
++        )(
++            q_padded.reshape(-1, head_dim),
++            k[:, 0].to(torch.bfloat16).contiguous(),
++            logits,
++            starts,
++            ends,
++            float(score_scale or math.sqrt(head_dim)),
++        )
++        logits = logits[:rows]
++        if mask_outside:
++            _tilelang_qsa_mqa_mask_kernel()(logits, starts[:rows], ends[:rows])
++        return logits
++
+     _tilelang_qsa_mqa_prefill_kernel(
+         heads=heads, head_dim=head_dim, block_q=block_q, split=split
+     )(
+@@ -428,9 +548,12 @@
+     row_starts: torch.Tensor,
+     row_ends: torch.Tensor,
+     score_scale: Optional[float] = None,
++    mask_outside: bool = True,
+ ) -> torch.Tensor:
+     if q.is_cuda and HAS_TILELANG:
+-        return tilelang_qsa_mqa_prefill(q, k, row_starts, row_ends, score_scale)
++        return tilelang_qsa_mqa_prefill(
++            q, k, row_starts, row_ends, score_scale, mask_outside=mask_outside
++        )
+     return torch_qsa_mqa_prefill(q, k, row_starts, row_ends, score_scale)
+ 
+ 
+diff -ruN a/python/sglang/srt/layers/attention/qsa/qsa_indexer.py b/python/sglang/srt/layers/attention/qsa/qsa_indexer.py
+--- a/python/sglang/srt/layers/attention/qsa/qsa_indexer.py	2026-11-30 00:36:05
++++ b/python/sglang/srt/layers/attention/qsa/qsa_indexer.py	2026-11-30 00:36:05
+@@ -608,6 +608,7 @@
+                     compressed_keys,
+                     row_starts[chunk_slice],
+                     row_ends[chunk_slice],
++                    mask_outside=not (q.is_cuda and self.block_topk == 512),
+                 )
+                 if stall_diagnostics is not None:
+                     stall_diagnostics.mark_stage(

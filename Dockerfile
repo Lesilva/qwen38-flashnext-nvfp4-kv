@@ -31,6 +31,13 @@ COPY overlay/pennyroyal-${PENNY}/optional-qsa-indexer-splitk/python/ /opt/pennyr
 # COPY overlay/pennyroyal-3.1.5/optional-wide-verify/python/ /opt/pennyroyal/python/
 # ENV QWEN_C_MC_TOPK=1 QWEN_EP_HC_WIDE=1 QWEN_I_WIDE_LMHEAD=1 QWEN_J_WIDE_FP8LIN=1
 
+# Optional (3.1.5 only): fused MQA prefill scale + skip redundant zero-fill/mask before fast_topk.
+# Bit-identical logits; must be copied AFTER optional-qsa-indexer-splitk and optional-wide-verify. Uncomment for PENNY=3.1.5:
+# COPY overlay/pennyroyal-3.1.5/optional-qsa-mqa-fused/python/ /opt/pennyroyal/python/
+# ENV QWEN_P_MQA_FUSED=1
+# Also production-tested on Pennyroyal 3.1.5 (see docs/results.md §11):
+# ENV SGLANG_TRITON_PDL=1 FLASHINFER_GDN_WY_STRIDED_QKV=1 SGLANG_QSA_META_PAGE_PARALLEL=1
+
 # 2.5.3 only: RecoverSSM none-mode budget fix (3.0 ships the upstream fix). Uncomment for PENNY=2.5.3;
 # it replaces kv_cache_configurator.py with a version that contains both changes.
 # COPY overlay/pennyroyal-2.5.3/optional-recoverssm-budget/python/ /opt/pennyroyal/python/

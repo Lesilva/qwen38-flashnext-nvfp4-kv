@@ -246,3 +246,40 @@ Each path logs one line the first time it is used.
 **Fewer draft steps at high concurrency was rejected.** I also tried Penny's adaptive tiers with 1 or 2 NEXTN steps at ≥5 streams. Both lost to fixed 3 steps once the cliff was gone: steps got faster, but acceptance fell from about 2.78 to 2.41 (2 steps) or 1.81 (1 step). An earlier "1 step is +22–24% at 8/16 streams" result was mostly the cliff.
 
 A table that reaches 1 step also makes Penny disable `index_share_for_mtp_iteration` for every width, including 1–4 streams.
+
+## 11. Single-stream decode + prefill fusion (`qfuse moe` + env flags + `optional-qsa-mqa-fused`, Pennyroyal 3.1.5, production since 2026-11-29)
+
+On top of the 2026-11-24 production configuration (`optional-wide-verify` + 3-step NEXTN + 1.5M NVFP4 KV pool, 350 W cap), this round combines three production-promoted additions:
+1. **`extras/qfuse/` (`QFUSE_KERNELS=moe`)**: single-kernel W4A4 MoE (`qf_moe`) for 1–8 rows (C1/C2 NEXTN verify). All **49** FP4 MoE layers (48 target + 1 MTP draft) passed verification.
+2. **Three zero-cost env flags**: `SGLANG_TRITON_PDL=1`, `FLASHINFER_GDN_WY_STRIDED_QKV=1`, `SGLANG_QSA_META_PAGE_PARALLEL=1`.
+3. **`optional-qsa-mqa-fused` (`QWEN_P_MQA_FUSED=1`)**: fuses `/ Scale` into `_tilelang_qsa_mqa_prefill_fused_kernel` (guarded by `col < keys`) and skips the `torch.zeros` fill + `_tilelang_qsa_mqa_mask_kernel` launch in `QSAIndexer.select_prefill_tokens` when `fast_topk` (`block_topk == 512`) immediately reads only `[row_starts, row_ends)`. Logits inside `[row_starts, row_ends)` and top-512 sets are **bit-exact** (`max_logit_diff = 0.0`).
+
+**Hardware & offline microbenchmarks (350 W cap):**
+- **350 W GPU ceiling**: 256 MiB D2D copy **1473.4 GB/s** (0.364 ms); BF16 GEMM `4096³` **425.4 TFLOPS** / `8192³` **395.2 TFLOPS**; FP8 GEMM (`sgl_kernel.fp8_scaled_mm`) `4096³` **735.4 TFLOPS** / `8192³` **818.8 TFLOPS** (post-burst 2610 MHz SM, 13365 MHz Mem).
+- **`optional-qsa-mqa-fused` (mqa + `fast_topk`, `tests/test_qsa_mqa_fused.py`)**: `(544, 58448)` **340.48 → 253.50 µs** (**1.343×**); `(256, 120000)` **360.58 → 274.69 µs** (**1.313×**); `max_logit_diff = 0.0` across all 7 shapes and packed-segment cases.
+- *Rejected offline*: switching `HyperConnection` `GatedResidual.mix()` prefill rows (`M > 64`, narrow `K/N = 320`) to FP8 saved only 18.6% at `M = 2048` and regressed at `M = 512` (`0.839×`) due to `per_token_quant` fixed overhead. Dropped before the serving window.
+
+**`qf_moe` KLD measurement (2026-11-25, 24 documents against local unquantized W4A16/BF16 reference):**
+- Reference KL went from `0.03771` (stock 2026-11-24 W4A4 MoE) to **`0.03610`** (with `qf_moe`), paired per-doc delta **`−0.0017 ± 0.0022`** (95% CI spans 0), top-1 match rate `0.9403 → 0.9410`, bit-exact 4-vs-8-row slice self-check passed.
+
+**Served A/B panel (2026-11-29 window, 69.0 min downtime: `A0 → D (qf_moe + 3 env) → DP (D + P2) → A1`, then full suite on `DP`):**
+
+| Streams | `A0` / `A1` ms/step | `D` ms/step | `DP` ms/step | `DP` per-stream rate ratio |
+|---|---:|---:|---:|---:|
+| 1 (short) | 9.96 / 9.95 | 9.23 | **9.22** | **1.066** (+8.0% step speedup; 279.1 tok/s) |
+| 1 (230K context) | 10.40 / 10.39 | 9.68 | **9.67** | **1.069** (+7.5% step speedup; 253.8 tok/s) |
+| 2 | 12.68 / 12.29 | 11.79 | **11.79** | **1.048** |
+| 4 / 5 / 6 | 16.3 / 18.5 / 19.9 | 15.95 / 18.25 / 19.89 | **15.96 / 17.98 / 19.54** | 1.042 / 1.038 / 1.034 |
+| 8 / 12 / 16 | 23.1 / 28.9 / 33.1 | 22.99 / 28.01 / 32.71 | **22.51 / 28.24 / 32.24** | 1.025 / 1.004 / 1.024 |
+
+- 9-tier rate geomean vs `A0/A1`: **1.039** (min `1.004`). Panel batch consistency mean `|Δlogprob|`: `0.0205` (`A0/A1`: `0.0201/0.0146`, pass).
+- Cold prefill vs `D` (without `P2`): 128K `12,168 → 12,280 tok/s` (+0.9%), 240K `11,636 → 11,808 tok/s` (TTFT `20.46 → 20.17 s`, +1.5%).
+
+**32-case benchmark (`DP` full suite vs 2026-11-24 production baseline):**
+
+| Streams | 1 | 2 | 3 | 4 | 6 | 8 | 12 | 16 |
+|---|---|---|---|---|---|---|---|---|
+| Geomean | **1.117** | **1.076** | 1.023 | 1.029 | 1.018 | 1.013 | 1.010 | 1.007 |
+
+- **C1 geomean 1.117** (Chinese 1.117, English 1.155, Code 1.117, Tool 1.078), **overall 32-case geomean 1.036**, minimum `0.988` (`chinese-c12`).
+- **Full suite:** functional 22/22, Responses 5/5, concurrency 149 reqs / 9 groups pass (`1,384.7 tok/s` at C16 short), 490K three-needle pass (TTFT **51.03 s** vs `52.1 s`), 480K main + 15 subagents (TTFT **57.43 s** vs `58.3 s`, subagent max stall **0.288 s**, warm resume 479,040 cached TTFT **1.45 s**), stress 768 reqs / 0 errors / 0 retractions, 24-window paired NLL (`8K +0.0006 ± 0.0093`, `32K +0.0335 ± 0.0757`, `128K +0.0336 ± 0.0451`, no significant regression), #17 probe `0.0539` & ring probe `0.0628` (0 mismatch), minimum free VRAM **3,065 MiB** (startup available 4.40 GiB, container RAM peak 52.04 GiB, 350 W compliant).

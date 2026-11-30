@@ -38,6 +38,15 @@ COPY overlay/pennyroyal-${PENNY}/optional-qsa-indexer-splitk/python/ /opt/pennyr
 # Also production-tested on Pennyroyal 3.1.5 (see docs/results.md §11):
 # ENV SGLANG_TRITON_PDL=1 FLASHINFER_GDN_WY_STRIDED_QKV=1 SGLANG_QSA_META_PAGE_PARALLEL=1
 
+# Optional (3.1.5 only): 2026-11-30 decode/prefill/Block-Verification set (0006):
+# - A0 (QWEN_A_MQA_DEC_GRP=1): 4-row grouped zero-copy QSA decode MQA (SGLang #46631 adapted for SM120 page_size=64; 2-3.2x faster at 64K-512K)
+# - A1 (QWEN_A_FAST_CHAT=1): skip redundant tokenizer.decode -> re-encode on text-only multimodal Chat/Responses (SGLang #53103)
+# - A4 (QWEN_A_GDN_PREFILL=1): layernorm_gated save_stats=False + 4-in-1 fused_gdn_prefill_prep + FlashInfer GCD checkpoints
+# - B2 (QWEN_B_BLOCK_VERIFY=1 + --speculative-use-rejection-sampling): FR-Spec-96K-compatible Split-V Exact Block Verification (Sun et al., ICLR 2025)
+# Supersedes mqa.py and qsa_indexer.py from 0005 while preserving QWEN_P_MQA_FUSED=1 and QWEN_C_MC_TOPK=1. Uncomment for PENNY=3.1.5:
+# COPY overlay/pennyroyal-3.1.5/optional-decode-prefill-bv/python/ /opt/pennyroyal/python/
+# ENV QWEN_A_MQA_DEC_GRP=1 QWEN_A_FAST_CHAT=1 QWEN_A_GDN_PREFILL=1 QWEN_B_BLOCK_VERIFY=1
+
 # 2.5.3 only: RecoverSSM none-mode budget fix (3.0 ships the upstream fix). Uncomment for PENNY=2.5.3;
 # it replaces kv_cache_configurator.py with a version that contains both changes.
 # COPY overlay/pennyroyal-2.5.3/optional-recoverssm-budget/python/ /opt/pennyroyal/python/

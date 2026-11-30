@@ -58,6 +58,8 @@ docker run -d --name qwen38-nvfp4-kv \
 #   --speculative-adaptive --speculative-adaptive-config <adaptive-next.json> for code-rewrite-heavy use.
 # - --ple-offload-embedding, --quantization modelopt_fp4, the online MXFP8 flag and the
 #   YaRN override are checkpoint-/goal-specific (we serve 512K via YaRN x2).
-# - Production also enables optional-wide-verify, optional-qsa-mqa-fused (see Dockerfile /
-#   overlay-mounts.sh) and extras/qfuse (QFUSE=on QFUSE_KERNELS=moe PYTHONPATH=/opt/qfuse/boot);
-#   with 96 GB VRAM + 1.5M KV pool and the 71 GiB checkpoint, min free VRAM stays ~3.0 GiB.
+# - Production also enables optional-wide-verify, optional-qsa-mqa-fused, optional-decode-prefill-bv
+#   (QWEN_A_MQA_DEC_GRP=1 QWEN_A_FAST_CHAT=1 QWEN_A_GDN_PREFILL=1 QWEN_B_BLOCK_VERIFY=1 +
+#   --speculative-use-rejection-sampling; see Dockerfile / overlay-mounts.sh) and extras/qfuse
+#   (QFUSE=on QFUSE_KERNELS=moe PYTHONPATH=/opt/qfuse/boot); with 96 GB VRAM + 1.5M KV pool and the
+#   71 GiB checkpoint, startup free VRAM is ~4.0 GiB (min free ~3.0 GiB under load).

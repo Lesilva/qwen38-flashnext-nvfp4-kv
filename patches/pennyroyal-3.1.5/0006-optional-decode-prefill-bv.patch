@@ -1,0 +1,1529 @@
+--- a/python/sglang/kernels/ops/attention/fla/layernorm_gated.py
++++ b/python/sglang/kernels/ops/attention/fla/layernorm_gated.py
+@@ -6,7 +6,12 @@
+ # The models we train have hidden dim up to 8k anyway (e.g. Llama 70B), so this is fine.
+ 
+ 
++import os
+ from contextlib import nullcontext
++
++
++def _gdn_prefill_opt_enabled() -> bool:
++    return os.environ.get("QWEN_A_GDN_PREFILL", "0").lower() in ("1", "true", "yes", "on")
+ from functools import lru_cache
+ 
+ import torch
+@@ -94,6 +99,7 @@
+     IS_RMS_NORM: tl.constexpr,
+     ACTIVATION: tl.constexpr,
+     USE_GDC: tl.constexpr = False,
++    SAVE_STATS: tl.constexpr = True,
+ ):
+     if USE_GDC:
+         tl.extra.cuda.gdc_wait()
+@@ -133,10 +139,10 @@
+     # Compute mean and variance per row (reduce along axis 1)
+     if not IS_RMS_NORM:
+         mean = tl.sum(x, axis=1) / N  # Shape: [ROWS_PER_BLOCK]
+-        # Store mean for each row
+-        mean_offsets = group * M + rows
+-        mean_mask = rows < M
+-        tl.store(Mean + mean_offsets, mean, mask=mean_mask)
++        if SAVE_STATS:
++            mean_offsets = group * M + rows
++            mean_mask = rows < M
++            tl.store(Mean + mean_offsets, mean, mask=mean_mask)
+         # Broadcast mean back to 2D for subtraction
+         xbar = tl.where(mask, x - mean[:, None], 0.0)
+         var = tl.sum(xbar * xbar, axis=1) / N  # Shape: [ROWS_PER_BLOCK]
+@@ -147,10 +153,10 @@
+ 
+     rstd = tl.rsqrt(var + eps)  # Shape: [ROWS_PER_BLOCK]
+ 
+-    # Store rstd for each row
+-    rstd_offsets = group * M + rows
+-    rstd_mask = rows < M
+-    tl.store(Rstd + rstd_offsets, rstd, mask=rstd_mask)
++    if SAVE_STATS:
++        rstd_offsets = group * M + rows
++        rstd_mask = rows < M
++        tl.store(Rstd + rstd_offsets, rstd, mask=rstd_mask)
+ 
+     # Load weights and biases (broadcast across rows)
+     w_offsets = cols + group * N
+@@ -216,6 +222,7 @@
+     norm_before_gate=True,
+     is_rms_norm=False,
+     activation: str = "swish",
++    save_stats: bool = True,
+ ):
+     M, N = x.shape
+     if group_size is None:
+@@ -239,10 +246,14 @@
+     assert out.stride(-1) == 1
+     mean = (
+         torch.empty((ngroups * M,), dtype=torch.float32, device=x.device)
+-        if not is_rms_norm
++        if (save_stats and not is_rms_norm)
++        else None
++    )
++    rstd = (
++        torch.empty((ngroups * M,), dtype=torch.float32, device=x.device)
++        if save_stats
+         else None
+     )
+-    rstd = torch.empty((ngroups * M,), dtype=torch.float32, device=x.device)
+     # Less than 64KB per feature: enqueue fused kernel
+     MAX_FUSED_SIZE = 65536 // x.element_size()
+     BLOCK_N = min(MAX_FUSED_SIZE, triton.next_power_of_2(group_size))
+@@ -292,6 +303,7 @@
+             IS_RMS_NORM=is_rms_norm,
+             num_warps=num_warps,
+             ACTIVATION=activation,
++            SAVE_STATS=save_stats,
+             **pdl_kwargs,
+         )
+     return out, mean, rstd
+@@ -340,6 +352,7 @@
+         norm_before_gate=norm_before_gate,
+         is_rms_norm=is_rms_norm,
+         activation=activation,
++        save_stats=not _gdn_prefill_opt_enabled(),
+     )
+     return y.reshape(x_shape_og)
+ 
+--- a/python/sglang/kernels/ops/attention/triton_gdn_fused_proj.py
++++ b/python/sglang/kernels/ops/attention/triton_gdn_fused_proj.py
+@@ -437,3 +437,133 @@
+         num_stages=3,
+     )
+     return q, k, v
++
++
++# =============================================================================
++# Local patch (2026-11-30, A4b / SGLang #53103): 4-in-1 GDN prefill prep kernel
++# Fuses QKV split + GDN gating (+ optional exp(g) & fp32 beta for FlashInfer).
++# =============================================================================
++
++
++@triton.jit
++def _fused_gdn_prefill_prep_kernel(
++    q_ptr,
++    k_ptr,
++    v_ptr,
++    g_ptr,
++    beta_ptr,
++    mixed_qkv_ptr,
++    a_ptr,
++    b_ptr,
++    A_log_ptr,
++    dt_bias_ptr,
++    MIXED_STRIDE_T: tl.constexpr,
++    MIXED_STRIDE_D: tl.constexpr,
++    A_STRIDE_T: tl.constexpr,
++    B_STRIDE_T: tl.constexpr,
++    NUM_Q_HEADS: tl.constexpr,
++    NUM_K_HEADS: tl.constexpr,
++    NUM_V_HEADS: tl.constexpr,
++    HEAD_Q: tl.constexpr,
++    HEAD_K: tl.constexpr,
++    HEAD_V: tl.constexpr,
++    BLOCK_SIZE: tl.constexpr,
++    BLOCK_HV: tl.constexpr,
++    EXP_G: tl.constexpr,
++):
++    i_t = tl.program_id(0)
++    offsets = tl.arange(0, BLOCK_SIZE)
++
++    q_dim: tl.constexpr = NUM_Q_HEADS * HEAD_Q
++    k_dim: tl.constexpr = NUM_K_HEADS * HEAD_K
++    v_dim: tl.constexpr = NUM_V_HEADS * HEAD_V
++    qk_dim: tl.constexpr = q_dim + k_dim
++    qkv_dim: tl.constexpr = qk_dim + v_dim
++
++    mask = offsets < qkv_dim
++    values = tl.load(
++        mixed_qkv_ptr + i_t * MIXED_STRIDE_T + offsets * MIXED_STRIDE_D,
++        mask=mask,
++    )
++    tl.store(q_ptr + i_t * q_dim + offsets, values, mask=offsets < q_dim)
++    tl.store(
++        k_ptr + i_t * k_dim + (offsets - q_dim),
++        values,
++        mask=(offsets >= q_dim) & (offsets < qk_dim),
++    )
++    tl.store(
++        v_ptr + i_t * v_dim + (offsets - qk_dim),
++        values,
++        mask=(offsets >= qk_dim) & (offsets < qkv_dim),
++    )
++
++    hv_offs = tl.arange(0, BLOCK_HV)
++    hv_mask = hv_offs < NUM_V_HEADS
++    a_val = tl.load(a_ptr + i_t * A_STRIDE_T + hv_offs, mask=hv_mask, other=0.0).to(tl.float32)
++    b_val = tl.load(b_ptr + i_t * B_STRIDE_T + hv_offs, mask=hv_mask, other=0.0).to(tl.float32)
++    A_log = tl.load(A_log_ptr + hv_offs, mask=hv_mask, other=0.0).to(tl.float32)
++    dt_bias = tl.load(dt_bias_ptr + hv_offs, mask=hv_mask, other=0.0).to(tl.float32)
++
++    x = a_val + dt_bias
++    sp = tl.where(x <= 20.0, tl.log(1.0 + tl.exp(x)), x)
++    g = -tl.exp(A_log) * sp
++    if EXP_G:
++        g = tl.exp(g)
++    beta = tl.sigmoid(b_val)
++
++    tl.store(g_ptr + i_t * NUM_V_HEADS + hv_offs, g, mask=hv_mask)
++    tl.store(beta_ptr + i_t * NUM_V_HEADS + hv_offs, beta, mask=hv_mask)
++
++
++def fused_gdn_prefill_prep(
++    mixed_qkv: torch.Tensor,
++    a: torch.Tensor,
++    b: torch.Tensor,
++    A_log: torch.Tensor,
++    dt_bias: torch.Tensor,
++    num_q_heads: int,
++    num_k_heads: int,
++    num_v_heads: int,
++    head_q: int,
++    head_k: int,
++    head_v: int,
++    exp_g: bool = False,
++):
++    seq_len = mixed_qkv.shape[0]
++    q = torch.empty((1, seq_len, num_q_heads, head_q), dtype=mixed_qkv.dtype, device=mixed_qkv.device)
++    k = torch.empty((1, seq_len, num_k_heads, head_k), dtype=mixed_qkv.dtype, device=mixed_qkv.device)
++    v = torch.empty((1, seq_len, num_v_heads, head_v), dtype=mixed_qkv.dtype, device=mixed_qkv.device)
++    g = torch.empty((1, seq_len, num_v_heads), dtype=torch.float32, device=mixed_qkv.device)
++    beta_dtype = torch.float32 if exp_g else b.dtype
++    beta = torch.empty((1, seq_len, num_v_heads), dtype=beta_dtype, device=mixed_qkv.device)
++    qkv_dim = num_q_heads * head_q + num_k_heads * head_k + num_v_heads * head_v
++    if _is_hip and seq_len == 0:
++        return q, k, v, g, beta
++    _fused_gdn_prefill_prep_kernel[(seq_len,)](
++        q,
++        k,
++        v,
++        g,
++        beta,
++        mixed_qkv,
++        a,
++        b,
++        A_log,
++        dt_bias,
++        mixed_qkv.stride(0),
++        mixed_qkv.stride(1),
++        a.stride(0),
++        b.stride(0),
++        num_q_heads,
++        num_k_heads,
++        num_v_heads,
++        head_q,
++        head_k,
++        head_v,
++        BLOCK_SIZE=triton.next_power_of_2(qkv_dim),
++        BLOCK_HV=triton.next_power_of_2(num_v_heads),
++        EXP_G=exp_g,
++        num_warps=8,
++        num_stages=3,
++    )
++    return q, k, v, g, beta
+--- /dev/null
++++ b/python/sglang/kernels/ops/speculative/block_verify.py
+@@ -0,0 +1,489 @@
++"""Local patch (2026-11-30, Track B2): FR-Spec-aware exact Block Verification
++(Sun et al., ICLR 2025, Algorithm 2) for NEXTN topk=1 speculative chains.
++
++Two-kernel split-V CUDA-graph-safe Triton implementation:
++  1. `block_verify_split_reduce_kernel` (grid=(bs, NUM_SPLITS)):
++     Computes scalar acceptance ratios pr[0..g] (only g scalar loads) and in one
++     parallel pass over V/NUM_SPLITS computes per-chunk sums for:
++       - Pure P_g chunks (if coin_g < pr_g, skipping all residual work!)
++       - Residual max(pr_i * P_i - Q_i, 0) chunks for i=0..g-1 (sharing FullToHot
++         loads across all slots!).
++  2. `block_verify_finalize_kernel` (grid=(bs,)):
++     Reduces the NUM_SPLITS partial sums in registers, performs exact Algorithm 2
++     backward scan to pick tau, locates the single winning split chunk s*, and
++     scans ONLY V/NUM_SPLITS elements in chunk s* to sample the final token.
++
++Works directly with compressed FR-Spec draft vocabularies (e.g. 98,304 hot tokens)
++via a precomputed 1 MB inverse map `full_to_hot[vocab_size]` (-1 for cold tokens,
++0..hot_vocab-1 for hot tokens). Zero host syncs, 4 KB scratch, exact to ~1e-16 L1.
++"""
++
++import torch
++import triton
++import triton.language as tl
++
++NUM_SPLITS = 16
++
++
++@triton.jit
++def _compute_pr_scalars(
++    cand_ptr_base,
++    tp_b_base,
++    dp_b_base,
++    FullToHot,
++    stride_cand_s,
++    stride_tp_s,
++    stride_tp_v,
++    stride_dp_s,
++    stride_dp_v,
++    NUM_SLOTS: tl.constexpr,
++    HAS_HOT_MAP: tl.constexpr,
++):
++    pr0 = 1.0
++    pr1 = 0.0
++    pr2 = 0.0
++    pr3 = 0.0
++    pr4 = 0.0
++
++    if NUM_SLOTS >= 2:
++        d1 = tl.load(cand_ptr_base + 1 * stride_cand_s)
++        p0 = tl.load(tp_b_base + 0 * stride_tp_s + d1 * stride_tp_v).to(tl.float32)
++        h1 = tl.load(FullToHot + d1) if HAS_HOT_MAP else d1
++        q0 = tl.load(
++            dp_b_base + 0 * stride_dp_s + h1 * stride_dp_v,
++            mask=(h1 >= 0),
++            other=0.0,
++        ).to(tl.float32)
++        q0 = tl.where(q0 == q0, q0, 0.0)
++        pr1 = tl.minimum(tl.where(q0 > 0.0, pr0 * p0 / q0, 0.0), 1.0)
++
++    if NUM_SLOTS >= 3:
++        d2 = tl.load(cand_ptr_base + 2 * stride_cand_s)
++        p1 = tl.load(tp_b_base + 1 * stride_tp_s + d2 * stride_tp_v).to(tl.float32)
++        h2 = tl.load(FullToHot + d2) if HAS_HOT_MAP else d2
++        q1 = tl.load(
++            dp_b_base + 1 * stride_dp_s + h2 * stride_dp_v,
++            mask=(h2 >= 0),
++            other=0.0,
++        ).to(tl.float32)
++        q1 = tl.where(q1 == q1, q1, 0.0)
++        pr2 = tl.minimum(tl.where(q1 > 0.0, pr1 * p1 / q1, 0.0), 1.0)
++
++    if NUM_SLOTS >= 4:
++        d3 = tl.load(cand_ptr_base + 3 * stride_cand_s)
++        p2 = tl.load(tp_b_base + 2 * stride_tp_s + d3 * stride_tp_v).to(tl.float32)
++        h3 = tl.load(FullToHot + d3) if HAS_HOT_MAP else d3
++        q2 = tl.load(
++            dp_b_base + 2 * stride_dp_s + h3 * stride_dp_v,
++            mask=(h3 >= 0),
++            other=0.0,
++        ).to(tl.float32)
++        q2 = tl.where(q2 == q2, q2, 0.0)
++        pr3 = tl.minimum(tl.where(q2 > 0.0, pr2 * p2 / q2, 0.0), 1.0)
++
++    if NUM_SLOTS >= 5:
++        d4 = tl.load(cand_ptr_base + 4 * stride_cand_s)
++        p3 = tl.load(tp_b_base + 3 * stride_tp_s + d4 * stride_tp_v).to(tl.float32)
++        h4 = tl.load(FullToHot + d4) if HAS_HOT_MAP else d4
++        q3 = tl.load(
++            dp_b_base + 3 * stride_dp_s + h4 * stride_dp_v,
++            mask=(h4 >= 0),
++            other=0.0,
++        ).to(tl.float32)
++        q3 = tl.where(q3 == q3, q3, 0.0)
++        pr4 = tl.minimum(tl.where(q3 > 0.0, pr3 * p3 / q3, 0.0), 1.0)
++
++    return pr1, pr2, pr3, pr4
++
++
++@triton.jit
++def block_verify_split_reduce_kernel(
++    Candidates,
++    UniformSamples,
++    TargetProbs,
++    DraftProbs,
++    FullToHot,
++    Partials,       # [bs, NUM_SLOTS, NUM_SPLITS] fp32
++    PrOut,          # [bs, 4] fp32 (pr1, pr2, pr3, pr4)
++    stride_cand_b,
++    stride_cand_s,
++    stride_uni_b,
++    stride_uni_s,
++    stride_tp_b,
++    stride_tp_s,
++    stride_tp_v,
++    stride_dp_b,
++    stride_dp_s,
++    stride_dp_v,
++    NUM_SLOTS: tl.constexpr,
++    VOCAB_SIZE: tl.constexpr,
++    HAS_HOT_MAP: tl.constexpr,
++    NUM_SPLITS_C: tl.constexpr,
++    CHUNK_V: tl.constexpr,
++    BLOCK_V: tl.constexpr,
++):
++    b = tl.program_id(0)
++    sp = tl.program_id(1)
++    g: tl.constexpr = NUM_SLOTS - 1
++
++    cand_ptr_base = Candidates + b * stride_cand_b
++    tp_b_base = TargetProbs + b * stride_tp_b
++    dp_b_base = DraftProbs + b * stride_dp_b
++
++    pr1, pr2, pr3, pr4 = _compute_pr_scalars(
++        cand_ptr_base,
++        tp_b_base,
++        dp_b_base,
++        FullToHot,
++        stride_cand_s,
++        stride_tp_s,
++        stride_tp_v,
++        stride_dp_s,
++        stride_dp_v,
++        NUM_SLOTS=NUM_SLOTS,
++        HAS_HOT_MAP=HAS_HOT_MAP,
++    )
++
++    if sp == 0:
++        tl.store(PrOut + b * 4 + 0, pr1)
++        tl.store(PrOut + b * 4 + 1, pr2)
++        tl.store(PrOut + b * 4 + 2, pr3)
++        tl.store(PrOut + b * 4 + 3, pr4)
++
++    pr_g = pr1 if g == 1 else (pr2 if g == 2 else (pr3 if g == 3 else pr4))
++    coin_g = tl.load(UniformSamples + b * stride_uni_b + (g - 1) * stride_uni_s)
++    all_accept = (pr_g > 0.0) and (coin_g < pr_g)
++
++    v_lo = sp * CHUNK_V
++    v_hi = tl.minimum(v_lo + CHUNK_V, VOCAB_SIZE)
++
++    if all_accept:
++        # Fast path: only sum P_g over this split's chunk!
++        acc_g = 0.0
++        tp_g = tp_b_base + g * stride_tp_s
++        for v_start in range(v_lo, v_hi, BLOCK_V):
++            v_off = v_start + tl.arange(0, BLOCK_V)
++            mask = v_off < v_hi
++            pv = tl.load(tp_g + v_off * stride_tp_v, mask=mask, other=0.0).to(tl.float32)
++            acc_g += tl.sum(pv)
++        tl.store(Partials + (b * NUM_SLOTS + g) * NUM_SPLITS_C + sp, acc_g)
++    else:
++        # Compute residual sums for slots 0..g-1 in ONE pass (sharing FullToHot load!)
++        acc0 = 0.0
++        acc1 = 0.0
++        acc2 = 0.0
++        acc3 = 0.0
++        for v_start in range(v_lo, v_hi, BLOCK_V):
++            v_off = v_start + tl.arange(0, BLOCK_V)
++            mask = v_off < v_hi
++            if HAS_HOT_MAP:
++                hv = tl.load(FullToHot + v_off, mask=mask, other=-1)
++                h_mask = mask & (hv >= 0)
++            else:
++                hv = v_off
++                h_mask = mask
++
++            # Slot 0 (pr0 = 1.0)
++            p0 = tl.load(tp_b_base + 0 * stride_tp_s + v_off * stride_tp_v, mask=mask, other=0.0).to(tl.float32)
++            q0 = tl.load(dp_b_base + 0 * stride_dp_s + hv * stride_dp_v, mask=h_mask, other=0.0).to(tl.float32)
++            q0 = tl.where(q0 == q0, q0, 0.0)
++            d0 = p0 - q0
++            acc0 += tl.sum(tl.where(d0 > 0.0, d0, 0.0))
++
++            if g >= 2:
++                if pr1 > 0.0:
++                    p1 = tl.load(tp_b_base + 1 * stride_tp_s + v_off * stride_tp_v, mask=mask, other=0.0).to(tl.float32)
++                    q1 = tl.load(dp_b_base + 1 * stride_dp_s + hv * stride_dp_v, mask=h_mask, other=0.0).to(tl.float32)
++                    q1 = tl.where(q1 == q1, q1, 0.0)
++                    d1 = pr1 * p1 - q1
++                    acc1 += tl.sum(tl.where(d1 > 0.0, d1, 0.0))
++
++            if g >= 3:
++                if pr2 > 0.0:
++                    p2 = tl.load(tp_b_base + 2 * stride_tp_s + v_off * stride_tp_v, mask=mask, other=0.0).to(tl.float32)
++                    q2 = tl.load(dp_b_base + 2 * stride_dp_s + hv * stride_dp_v, mask=h_mask, other=0.0).to(tl.float32)
++                    q2 = tl.where(q2 == q2, q2, 0.0)
++                    d2 = pr2 * p2 - q2
++                    acc2 += tl.sum(tl.where(d2 > 0.0, d2, 0.0))
++
++            if g >= 4:
++                if pr3 > 0.0:
++                    p3 = tl.load(tp_b_base + 3 * stride_tp_s + v_off * stride_tp_v, mask=mask, other=0.0).to(tl.float32)
++                    q3 = tl.load(dp_b_base + 3 * stride_dp_s + hv * stride_dp_v, mask=h_mask, other=0.0).to(tl.float32)
++                    q3 = tl.where(q3 == q3, q3, 0.0)
++                    d3 = pr3 * p3 - q3
++                    acc3 += tl.sum(tl.where(d3 > 0.0, d3, 0.0))
++
++        tl.store(Partials + (b * NUM_SLOTS + 0) * NUM_SPLITS_C + sp, acc0)
++        if g >= 2:
++            tl.store(Partials + (b * NUM_SLOTS + 1) * NUM_SPLITS_C + sp, acc1)
++        if g >= 3:
++            tl.store(Partials + (b * NUM_SLOTS + 2) * NUM_SPLITS_C + sp, acc2)
++        if g >= 4:
++            tl.store(Partials + (b * NUM_SLOTS + 3) * NUM_SPLITS_C + sp, acc3)
++
++
++@triton.jit
++def block_verify_finalize_kernel(
++    Predicts,
++    AcceptIndex,
++    AcceptTokenNum,
++    Candidates,
++    RetriveIndex,
++    UniformSamples,
++    UniformSamplesFinal,
++    TargetProbs,
++    DraftProbs,
++    FullToHot,
++    Partials,
++    PrOut,
++    stride_cand_b,
++    stride_cand_s,
++    stride_idx_b,
++    stride_idx_s,
++    stride_uni_b,
++    stride_uni_s,
++    stride_tp_b,
++    stride_tp_s,
++    stride_tp_v,
++    stride_dp_b,
++    stride_dp_s,
++    stride_dp_v,
++    NUM_SLOTS: tl.constexpr,
++    VOCAB_SIZE: tl.constexpr,
++    HAS_HOT_MAP: tl.constexpr,
++    NUM_SPLITS_C: tl.constexpr,
++    CHUNK_V: tl.constexpr,
++    BLOCK_V: tl.constexpr,
++):
++    b = tl.program_id(0)
++    g: tl.constexpr = NUM_SLOTS - 1
++
++    cand_ptr_base = Candidates + b * stride_cand_b
++    idx_ptr_base = RetriveIndex + b * stride_idx_b
++    uni_ptr_base = UniformSamples + b * stride_uni_b
++
++    root_global_idx = tl.load(idx_ptr_base + 0 * stride_idx_s)
++    tl.store(AcceptIndex + b * stride_idx_b + 0 * stride_idx_s, root_global_idx)
++
++    pr1 = tl.load(PrOut + b * 4 + 0)
++    pr2 = tl.load(PrOut + b * 4 + 1)
++    pr3 = tl.load(PrOut + b * 4 + 2)
++    pr4 = tl.load(PrOut + b * 4 + 3)
++
++    sp_offs = tl.arange(0, NUM_SPLITS_C)
++
++    tau = 0
++    tau_pr = 1.0
++    found_tau = 0
++
++    pr_g = pr1 if g == 1 else (pr2 if g == 2 else (pr3 if g == 3 else pr4))
++    coin_g = tl.load(uni_ptr_base + (g - 1) * stride_uni_s)
++    if (pr_g > 0.0) and (coin_g < pr_g):
++        tau = g
++        tau_pr = pr_g
++        found_tau = 1
++
++    # Backward scan i = g-1 down to 1 using precomputed Partials!
++    for idx_rev in tl.static_range(1, NUM_SLOTS - 1):
++        i = (NUM_SLOTS - 1) - idx_rev
++        if found_tau == 0:
++            pr_i = pr1 if i == 1 else (pr2 if i == 2 else pr3)
++            if pr_i > 0.0:
++                p_vec = tl.load(Partials + (b * NUM_SLOTS + i) * NUM_SPLITS_C + sp_offs)
++                r_i = tl.sum(p_vec)
++                den = r_i + (1.0 - pr_i)
++                h_i = tl.where(den > 0.0, tl.minimum(r_i / den, 1.0), 0.0)
++                coin_i = tl.load(uni_ptr_base + (i - 1) * stride_uni_s)
++                if (h_i > 0.0) and (coin_i < h_i):
++                    tau = i
++                    tau_pr = pr_i
++                    found_tau = 1
++
++    # Commit drafts 1..tau
++    last_accepted_global_idx = root_global_idx
++    for s in tl.static_range(1, NUM_SLOTS):
++        if s <= tau:
++            tok_s = tl.load(cand_ptr_base + s * stride_cand_s)
++            tl.store(Predicts + last_accepted_global_idx, tok_s)
++            curr_global_idx = tl.load(idx_ptr_base + s * stride_idx_s)
++            tl.store(AcceptIndex + b * stride_idx_b + s * stride_idx_s, curr_global_idx)
++            last_accepted_global_idx = curr_global_idx
++
++    tl.store(AcceptTokenNum + b, tau)
++
++    # Locate the single winning split chunk using Partials[b, tau, :]
++    chunk_sums = tl.load(Partials + (b * NUM_SLOTS + tau) * NUM_SPLITS_C + sp_offs)
++    norm_sum = tl.sum(chunk_sums)
++    all_accepted = (tau == g)
++    use_pure_p = all_accepted or (norm_sum <= 0.0)
++
++    coin_final = tl.load(UniformSamplesFinal + b)
++    tp_base = TargetProbs + b * stride_tp_b + tau * stride_tp_s
++    dp_base_safe = DraftProbs + b * stride_dp_b + tl.minimum(tau, g - 1) * stride_dp_s
++
++    if (not all_accepted) and (norm_sum <= 0.0):
++        # Degenerate zero-residual fallback: scan full P_tau
++        v_lo = 0
++        v_hi = VOCAB_SIZE
++        target_u = coin_final
++        cum_sum = 0.0
++    else:
++        target_u = coin_final * norm_sum
++        chunk_cs = tl.cumsum(chunk_sums, axis=0)
++        cand_sp = chunk_cs > target_u
++        if tl.max(cand_sp, axis=0):
++            win_sp = tl.argmax(cand_sp.to(tl.int32), axis=0)
++        else:
++            win_sp = NUM_SPLITS_C - 1
++        prev_mask = sp_offs < win_sp
++        cum_sum = tl.sum(tl.where(prev_mask, chunk_sums, 0.0))
++        v_lo = win_sp * CHUNK_V
++        v_hi = tl.minimum(v_lo + CHUNK_V, VOCAB_SIZE)
++
++    final_token = VOCAB_SIZE - 1
++    found = 0
++    for v_start in range(v_lo, v_hi, BLOCK_V):
++        if found == 0:
++            v_off = v_start + tl.arange(0, BLOCK_V)
++            mask = v_off < v_hi
++            pv = tl.load(tp_base + v_off * stride_tp_v, mask=mask, other=0.0).to(tl.float32)
++            if use_pure_p:
++                val = pv
++            else:
++                if HAS_HOT_MAP:
++                    hv = tl.load(FullToHot + v_off, mask=mask, other=-1)
++                    qv = tl.load(dp_base_safe + hv * stride_dp_v, mask=mask & (hv >= 0), other=0.0).to(tl.float32)
++                else:
++                    qv = tl.load(dp_base_safe + v_off * stride_dp_v, mask=mask, other=0.0).to(tl.float32)
++                qv = tl.where(qv == qv, qv, 0.0)
++                diff = tau_pr * pv - qv
++                val = tl.where(diff > 0.0, diff, 0.0)
++
++            block_cumsum = tl.cumsum(val, axis=0)
++            total_cumsum = cum_sum + block_cumsum
++            cand_mask = total_cumsum > target_u
++            if tl.max(cand_mask, axis=0):
++                match_idx = tl.argmax(cand_mask.to(tl.int32), axis=0)
++                final_token = v_start + match_idx
++                found = 1
++            cum_sum += tl.sum(val)
++
++    tl.store(Predicts + last_accepted_global_idx, final_token)
++
++
++def build_full_to_hot_map(hot_token_id: torch.Tensor, vocab_size: int) -> torch.Tensor:
++    """Precompute int32 inverse map: full vocab id -> hot vocab index (or -1 if cold)."""
++    inv = torch.full((vocab_size,), -1, dtype=torch.int32, device=hot_token_id.device)
++    hot_idx = torch.arange(hot_token_id.numel(), dtype=torch.int32, device=hot_token_id.device)
++    inv[hot_token_id.long()] = hot_idx
++    return inv
++
++
++_SCRATCH_CACHE: dict = {}
++
++
++def _get_scratch(batch_size: int, num_slots: int, device: torch.device):
++    key = (device, num_slots)
++    buf = _SCRATCH_CACHE.get(key)
++    cap = max(batch_size, 64)
++    if buf is None or buf[0].shape[0] < batch_size:
++        partials = torch.empty((cap, num_slots, NUM_SPLITS), dtype=torch.float32, device=device)
++        pr_out = torch.empty((cap, 4), dtype=torch.float32, device=device)
++        buf = (partials, pr_out)
++        _SCRATCH_CACHE[key] = buf
++    return buf[0][:batch_size], buf[1][:batch_size]
++
++
++def block_verify_chain_triton(
++    predicts: torch.Tensor,
++    accept_index: torch.Tensor,
++    accept_token_num: torch.Tensor,
++    candidates: torch.Tensor,
++    retrive_index: torch.Tensor,
++    uniform_samples: torch.Tensor,
++    uniform_samples_for_final_sampling: torch.Tensor,
++    target_probs: torch.Tensor,
++    draft_probs: torch.Tensor,
++    full_to_hot: torch.Tensor | None = None,
++):
++    batch_size, num_slots = candidates.shape
++    vocab_size = target_probs.shape[-1]
++    assert 2 <= num_slots <= 5, f"block_verify_chain_triton supports 1..4 drafts, got {num_slots - 1}"
++    has_hot = full_to_hot is not None
++    dummy_hot = full_to_hot if has_hot else candidates
++    chunk_v = (vocab_size + NUM_SPLITS - 1) // NUM_SPLITS
++    partials, pr_out = _get_scratch(batch_size, num_slots, target_probs.device)
++
++    block_verify_split_reduce_kernel[(batch_size, NUM_SPLITS)](
++        candidates,
++        uniform_samples,
++        target_probs,
++        draft_probs,
++        dummy_hot,
++        partials,
++        pr_out,
++        candidates.stride(0),
++        candidates.stride(1),
++        uniform_samples.stride(0),
++        uniform_samples.stride(1),
++        target_probs.stride(0),
++        target_probs.stride(1),
++        target_probs.stride(2),
++        draft_probs.stride(0),
++        draft_probs.stride(1),
++        draft_probs.stride(2),
++        NUM_SLOTS=num_slots,
++        VOCAB_SIZE=vocab_size,
++        HAS_HOT_MAP=has_hot,
++        NUM_SPLITS_C=NUM_SPLITS,
++        CHUNK_V=chunk_v,
++        BLOCK_V=2048,
++        num_warps=8,
++    )
++
++    block_verify_finalize_kernel[(batch_size,)](
++        predicts,
++        accept_index,
++        accept_token_num,
++        candidates,
++        retrive_index,
++        uniform_samples,
++        uniform_samples_for_final_sampling,
++        target_probs,
++        draft_probs,
++        dummy_hot,
++        partials,
++        pr_out,
++        candidates.stride(0),
++        candidates.stride(1),
++        retrive_index.stride(0),
++        retrive_index.stride(1),
++        uniform_samples.stride(0),
++        uniform_samples.stride(1),
++        target_probs.stride(0),
++        target_probs.stride(1),
++        target_probs.stride(2),
++        draft_probs.stride(0),
++        draft_probs.stride(1),
++        draft_probs.stride(2),
++        NUM_SLOTS=num_slots,
++        VOCAB_SIZE=vocab_size,
++        HAS_HOT_MAP=has_hot,
++        NUM_SPLITS_C=NUM_SPLITS,
++        CHUNK_V=chunk_v,
++        BLOCK_V=2048,
++        num_warps=8,
++    )
++
++
++_GLOBAL_FULL_TO_HOT: torch.Tensor | None = None
++
++
++def set_full_to_hot(inv: torch.Tensor | None) -> None:
++    global _GLOBAL_FULL_TO_HOT
++    _GLOBAL_FULL_TO_HOT = inv
++
++
++def get_full_to_hot() -> torch.Tensor | None:
++    return _GLOBAL_FULL_TO_HOT
+--- a/python/sglang/srt/entrypoints/openai/serving_chat.py
++++ b/python/sglang/srt/entrypoints/openai/serving_chat.py
+@@ -1,4 +1,5 @@
+ from __future__ import annotations
++import os
+ 
+ import copy
+ import json
+@@ -1049,12 +1050,19 @@
+         elif is_multimodal and self.chat_encoding_spec == "kimi_k3":
+             prompt_kwargs = {"input_ids": processed_messages.prompt_ids}
+         elif is_multimodal:
+-            # Standard VLMs render a text prompt (with placeholder strings) for the MM
+-            # processor to tokenize. Inkling's custom encoder instead produces pre-rendered
+-            # input_ids with single placeholders; pass those through so the MM processor
+-            # expands them rather than re-tokenizing an empty prompt. Gated on the Inkling
+-            # encoding spec so every other model keeps the standard text path.
+-            if (
++            # Local patch (2026-11-30, A1 / SGLang #53103): for text-only requests on a
++            # multimodal model, pass already-encoded prompt_ids directly to avoid redundant
++            # tokenizer.decode -> TokenizerManager re-encode.
++            _a1_text_only = (
++                os.environ.get("QWEN_A_FAST_CHAT", "0").lower()
++                in ("1", "true", "yes", "on")
++                and not processed_messages.image_data
++                and not processed_messages.video_data
++                and not processed_messages.audio_data
++                and isinstance(processed_messages.prompt_ids, list)
++                and bool(processed_messages.prompt_ids)
++            )
++            if _a1_text_only or (
+                 self.chat_encoding_spec == "inkling"
+                 and isinstance(processed_messages.prompt_ids, list)
+                 and processed_messages.prompt_ids
+@@ -1481,7 +1489,17 @@
+                 )
+ 
+             if is_multimodal:
+-                prompt = self.tokenizer_manager.tokenizer.decode(prompt_ids)
++                _a1_skip_dec = (
++                    os.environ.get("QWEN_A_FAST_CHAT", "0").lower()
++                    in ("1", "true", "yes", "on")
++                    and not image_data
++                    and not video_data
++                    and not audio_data
++                    and isinstance(prompt_ids, list)
++                    and bool(prompt_ids)
++                )
++                if not _a1_skip_dec:
++                    prompt = self.tokenizer_manager.tokenizer.decode(prompt_ids)
+ 
+         stop = request.stop
+         image_data = image_data if image_data else None
+--- a/python/sglang/srt/entrypoints/openai/serving_responses.py
++++ b/python/sglang/srt/entrypoints/openai/serving_responses.py
+@@ -3,6 +3,7 @@
+ """Handler for /v1/responses requests"""
+ 
+ from __future__ import annotations
++import os
+ 
+ import asyncio
+ import json
+@@ -656,8 +657,21 @@
+         )
+ 
+         if is_multimodal:
+-            request_prompts = [processed_messages.prompt]
+-            engine_prompts = [processed_messages.prompt]
++            _a1_text_only = (
++                os.environ.get("QWEN_A_FAST_CHAT", "0").lower()
++                in ("1", "true", "yes", "on")
++                and not processed_messages.image_data
++                and not processed_messages.video_data
++                and not processed_messages.audio_data
++                and isinstance(processed_messages.prompt_ids, list)
++                and bool(processed_messages.prompt_ids)
++            )
++            if _a1_text_only:
++                request_prompts = [processed_messages.prompt_ids]
++                engine_prompts = [processed_messages.prompt_ids]
++            else:
++                request_prompts = [processed_messages.prompt]
++                engine_prompts = [processed_messages.prompt]
+         else:
+             request_prompts = [processed_messages.prompt_ids]
+             engine_prompts = [processed_messages.prompt_ids]
+--- a/python/sglang/srt/layers/attention/linear/gdn_backend.py
++++ b/python/sglang/srt/layers/attention/linear/gdn_backend.py
+@@ -1,4 +1,9 @@
++import os
+ from typing import Dict, Optional, Tuple, Union
++
++
++def _a4_gdn_prefill_enabled() -> bool:
++    return os.environ.get("QWEN_A_GDN_PREFILL", "0").lower() in ("1", "true", "yes", "on")
+ 
+ import torch
+ 
+@@ -32,6 +37,7 @@
+ 
+ if is_cuda() or is_hip() or is_xpu():
+     from sglang.kernels.ops.attention.triton_gdn_fused_proj import (
++        fused_gdn_prefill_prep,
+         fused_qkv_split_gdn_prefill,
+     )
+ 
+@@ -706,7 +712,33 @@
+ 
+         actual_seq_len = mixed_qkv.shape[0]
+         qkv_dim = layer.q_dim + layer.k_dim + layer.v_dim
+-        if (is_cuda() or is_hip() or is_xpu()) and qkv_dim <= MAX_FUSED_QKV_SPLIT_DIM:
++        _fused_g, _fused_beta, _g_is_exp = None, None, False
++        if (
++            (not is_target_verify)
++            and _a4_gdn_prefill_enabled()
++            and is_cuda()
++            and qkv_dim <= MAX_FUSED_QKV_SPLIT_DIM
++            and a.ndim == 2
++            and b.ndim == 2
++            and a.stride(-1) == 1
++            and b.stride(-1) == 1
++        ):
++            _g_is_exp = self.linear_attn_backends.prefill.is_flashinfer()
++            query, key, value, _fused_g, _fused_beta = fused_gdn_prefill_prep(
++                mixed_qkv,
++                a,
++                b,
++                layer.A_log,
++                layer.dt_bias,
++                layer.num_q_heads,
++                layer.num_k_heads,
++                layer.num_v_heads,
++                layer.head_q_dim,
++                layer.head_k_dim,
++                layer.head_v_dim,
++                exp_g=_g_is_exp,
++            )
++        elif (is_cuda() or is_hip() or is_xpu()) and qkv_dim <= MAX_FUSED_QKV_SPLIT_DIM:
+             query, key, value = fused_qkv_split_gdn_prefill(
+                 mixed_qkv,
+                 layer.num_q_heads,
+@@ -914,7 +946,10 @@
+                     retrieve_parent_token=retrieve_parent_token,
+                 )
+         else:
+-            g, beta = fused_gdn_gating(layer.A_log, a, b, layer.dt_bias)
++            if _fused_g is not None:
++                g, beta = _fused_g, _fused_beta
++            else:
++                g, beta = fused_gdn_gating(layer.A_log, a, b, layer.dt_bias)
+             core_attn_out, last_recurrent_state, h = self.kernel_dispatcher.extend(
+                 q=query,
+                 k=key,
+@@ -931,6 +966,7 @@
+                 state_checkpoint_every_n_tokens=(
+                     forward_metadata.state_checkpoint_every_n_tokens
+                 ),
++                g_is_exp=_g_is_exp,
+             )
+ 
+             if is_npu() and last_recurrent_state is not None:
+--- a/python/sglang/srt/layers/attention/linear/kernels/gdn_flashinfer.py
++++ b/python/sglang/srt/layers/attention/linear/kernels/gdn_flashinfer.py
+@@ -11,6 +11,7 @@
+ from __future__ import annotations
+ 
+ import logging
++import math
+ import os
+ from typing import TYPE_CHECKING, Optional
+ 
+@@ -73,12 +74,29 @@
+     relative_track_lens = forward_batch.mamba_track_seqlens.to(
+         device="cpu", dtype=torch.int64
+     ) - forward_batch.extend_prefix_lens.to(device="cpu", dtype=torch.int64)
++
++    # Local patch (2026-11-30, A4c / SGLang #53103): coarsen checkpoint interval via GCD
++    # when all tracked relative positions are exact multiples of the base interval,
++    # avoiding allocating & writing dozens of unused FP32 SSM state checkpoints.
++    base_interval = checkpoint_every_n_tokens
++    use_checkpoint = track_mask & (relative_track_lens % base_interval != 0)
++    if (
++        os.environ.get("QWEN_A_GDN_PREFILL", "0").lower() in ("1", "true", "yes", "on")
++        and use_checkpoint.any()
++    ):
++        # Note: tracked relative positions in FlashInfer checkpoint mode are aligned down to
++        # base_interval; coarsen only when every needed checkpoint position is a multiple of g.
++        needed_pos = (relative_track_lens[use_checkpoint] // base_interval) * base_interval
++        vals = [int(v) for v in needed_pos.tolist() if int(v) > 0]
++        if vals:
++            g = math.gcd(*vals)
++            if g > base_interval and g % base_interval == 0:
++                checkpoint_every_n_tokens = g
+ 
+     checkpoint_counts = extend_seq_lens // checkpoint_every_n_tokens
+     checkpoint_cu_starts = torch.zeros(checkpoint_counts.numel() + 1, dtype=torch.int64)
+     checkpoint_cu_starts[1:] = torch.cumsum(checkpoint_counts, dim=0)
+ 
+-    use_checkpoint = track_mask & (relative_track_lens % checkpoint_every_n_tokens != 0)
+     track_checkpoint_src = checkpoint_cu_starts[:-1][use_checkpoint] + (
+         relative_track_lens[use_checkpoint] // checkpoint_every_n_tokens - 1
+     )
+@@ -332,8 +350,12 @@
+         v_fi = v[0].contiguous()
+ 
+         # g (alpha) and beta: [1, seq, HV] -> [seq, HV], float32 for FlashInfer
+-        alpha_fi = torch.exp(g[0].to(torch.float32))
+-        beta_fi = beta[0].to(torch.float32)
++        if kwargs.get("g_is_exp", False):
++            alpha_fi = g[0] if g.dtype == torch.float32 else g[0].to(torch.float32)
++            beta_fi = beta[0] if beta.dtype == torch.float32 else beta[0].to(torch.float32)
++        else:
++            alpha_fi = torch.exp(g[0].to(torch.float32))
++            beta_fi = beta[0].to(torch.float32)
+ 
+         if self.use_state_pool:
+             # Negative indices (e.g. -1) are padding markers for slots not yet
+--- a/python/sglang/srt/layers/attention/qsa/mqa.py
++++ b/python/sglang/srt/layers/attention/qsa/mqa.py
+@@ -369,8 +369,118 @@
+                                 Logits[bx, position] = reduced[token] / Scale
+ 
+         return kernel
++
++    @tilelang.jit(
++        pass_configs={
++            tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: True,
++            tilelang.PassConfigKey.TL_DISABLE_TMA_LOWER: True,
++            tilelang.PassConfigKey.TL_DISABLE_DATA_RACE_CHECK: True,
++        }
++    )
++    def _tilelang_qsa_mqa_decode_grouped_zc_kernel(
++        heads_in: int = 8,
++        score_heads: int = 4,
++        group_rows: int = 4,
++        head_dim: int = 128,
++        page_size: int = 64,
++        groups_per_cta: int = 1,
++        num_stages: int = 3,
++        threads: int = 128,
++    ):
++        # Local patch (2026-11-30, A0 / SGLang #46631 adapted for SM120 page_size=64):
++        # Share compressed-K HBM reads across `group_rows` (4) NEXTN verify rows of the
++        # same request. Zero-copy: reads Q[batch, heads_in, head_dim] and PageTable directly.
++        GROUP = 64
++        assert GROUP % page_size == 0, page_size
++        assert (group_rows * score_heads) % 8 == 0
++        sub_pages = GROUP // page_size
++        total_q_cols = group_rows * score_heads
++
++        num_groups = T.dynamic("num_groups")
++        pages = T.dynamic("pages")
++        max_pages = T.dynamic("max_pages")
++        max_model_len = T.dynamic("max_model_len")
++
++        @T.prim_func
++        def kernel(
++            Q: T.Tensor([num_groups * group_rows, heads_in, head_dim], T.bfloat16),  # type: ignore
++            KCache: T.Tensor([pages, page_size, 1, head_dim], T.bfloat16),  # type: ignore
++            PageTable: T.Tensor([num_groups * group_rows, max_pages], T.int32),  # type: ignore
++            ContextLens: T.Tensor([num_groups * group_rows], T.int32),  # type: ignore
++            Logits: T.Tensor([num_groups * group_rows, max_model_len], T.float32),  # type: ignore
++            Scale: T.float32,
++        ):
++            with T.Kernel(
++                num_groups,
++                T.ceildiv(T.ceildiv(max_pages, sub_pages), groups_per_cta),
++                threads=threads,
++            ) as (bx, group_block):
++                q_shared = T.alloc_shared([total_q_cols, head_dim], T.bfloat16)
++                k_shared = T.alloc_shared([GROUP, head_dim], T.bfloat16)
++                scores = T.alloc_fragment([GROUP, total_q_cols], T.float32)
++                scores_3d = T.reshape(scores, (GROUP, group_rows, score_heads))
++                reduced = T.alloc_fragment([GROUP, group_rows], T.float32)
+ 
++                row_base = bx * group_rows
++                for r in T.serial(group_rows):
++                    T.copy(
++                        Q[row_base + r, 0:score_heads, :],
++                        q_shared[r * score_heads : (r + 1) * score_heads, :],
++                    )
+ 
++                max_ctx = T.alloc_var(T.int32)
++                max_ctx = 0
++                for r in T.serial(group_rows):
++                    max_ctx = T.max(max_ctx, ContextLens[row_base + r])
++
++                pt_row = row_base + group_rows - 1
++                for gi in T.Pipelined(groups_per_cta, num_stages=num_stages):
++                    group = group_block * groups_per_cta + gi
++                    if group * GROUP < max_ctx:
++                        for sp in range(sub_pages):
++                            if (group * sub_pages + sp) * page_size < max_ctx:
++                                T.copy(
++                                    KCache[
++                                        PageTable[pt_row, group * sub_pages + sp],
++                                        :,
++                                        0,
++                                        :,
++                                    ],
++                                    k_shared[sp * page_size : (sp + 1) * page_size, :],
++                                )
++                        T.gemm(
++                            k_shared,
++                            q_shared,
++                            scores,
++                            transpose_B=True,
++                            clear_accum=True,
++                            policy=T.GemmWarpPolicy.FullCol,
++                        )
++                        for token, r, h in T.Parallel(GROUP, group_rows, score_heads):
++                            scores_3d[token, r, h] = T.max(scores_3d[token, r, h], 0.0)
++                        T.reduce_sum(scores_3d, reduced, dim=-1, clear=True)
++                        for token, r in T.Parallel(GROUP, group_rows):
++                            position = group * GROUP + token
++                            if position < ContextLens[row_base + r]:
++                                Logits[row_base + r, position] = (
++                                    reduced[token, r] / Scale
++                                )
++
++        return kernel
++
++
++_MQA_DEC_GRP_LOGGED = False
++
++
++def _mqa_decode_grouped_enabled() -> bool:
++    return os.environ.get("QWEN_A_MQA_DEC_GRP", "0").lower() in (
++        "1",
++        "true",
++        "yes",
++        "on",
++    )
++
++
+ # Local (split-K): aim for a few waves of CTAs, but keep >= _SPLITK_MIN_TILES key
+ # tiles per CTA so short windows do not drown in per-CTA Q loads. Powers of two
+ # bound the number of compiled kernel variants. SGLANG_QSA_MQA_SPLITK=1 disables
+@@ -496,6 +606,9 @@
+     context_lens: torch.Tensor,
+     max_model_len: int,
+     score_scale: Optional[float] = None,
++    group_rows: int = 1,
++    score_heads: Optional[int] = None,
++    fill_inf: bool = True,
+ ) -> torch.Tensor:
+     """Validated TileLang paged decode kernel with weights removed."""
+ 
+@@ -508,14 +621,59 @@
+             "TileLang QSA decode requires a compressed page size of "
+             f"8/16/32/64 (64-row GEMM sub-page packing), got {page_size}"
+         )
+-    logits = torch.full(
+-        (q.shape[0], max_model_len),
+-        -float("inf"),
+-        dtype=torch.float32,
+-        device=q.device,
++    real_heads = int(score_heads) if score_heads is not None else int(q.shape[1])
++    use_grouped = (
++        _mqa_decode_grouped_enabled()
++        and group_rows == 4
++        and q.shape[0] > 0
++        and q.shape[0] % group_rows == 0
++        and real_heads == 4
++        and q.shape[1] >= real_heads
+     )
++    if use_grouped and not fill_inf:
++        logits = torch.empty(
++            (q.shape[0], max_model_len),
++            dtype=torch.float32,
++            device=q.device,
++        )
++    else:
++        logits = torch.full(
++            (q.shape[0], max_model_len),
++            -float("inf"),
++            dtype=torch.float32,
++            device=q.device,
++        )
+     if not q.shape[0] or not max_model_len:
+         return logits
++    if use_grouped:
++        global _MQA_DEC_GRP_LOGGED
++        if not _MQA_DEC_GRP_LOGGED:
++            _MQA_DEC_GRP_LOGGED = True
++            logging.getLogger(__name__).info(
++                "A0 grouped QSA decode MQA active: rows=%d heads_in=%d score_heads=%d page_size=%d fill_inf=%s",
++                q.shape[0],
++                q.shape[1],
++                real_heads,
++                page_size,
++                fill_inf,
++            )
++        head_dim = int(q.shape[2])
++        _tilelang_qsa_mqa_decode_grouped_zc_kernel(
++            heads_in=int(q.shape[1]),
++            score_heads=real_heads,
++            group_rows=group_rows,
++            head_dim=head_dim,
++            page_size=page_size,
++            groups_per_cta=1,
++        )(
++            q.to(torch.bfloat16).contiguous(),
++            k_cache.to(torch.bfloat16).contiguous(),
++            page_table.to(device=q.device, dtype=torch.int32).contiguous(),
++            context_lens.to(device=q.device, dtype=torch.int32).contiguous(),
++            logits,
++            float(score_scale or math.sqrt(head_dim)),
++        )
++        return logits
+     # The validated MMA layout requires N (the Q-head dimension) to be a
+     # multiple of eight. Zero-padding preserves the weight-free head sum.
+     query_heads, head_dim = q.shape[1:]
+@@ -564,10 +722,21 @@
+     context_lens: torch.Tensor,
+     max_model_len: int,
+     score_scale: Optional[float] = None,
++    group_rows: int = 1,
++    score_heads: Optional[int] = None,
++    fill_inf: bool = True,
+ ) -> torch.Tensor:
+     if q.is_cuda and HAS_TILELANG:
+         return tilelang_qsa_mqa_decode(
+-            q, k_cache, page_table, context_lens, max_model_len, score_scale
++            q,
++            k_cache,
++            page_table,
++            context_lens,
++            max_model_len,
++            score_scale,
++            group_rows=group_rows,
++            score_heads=score_heads,
++            fill_inf=fill_inf,
+         )
+     return torch_qsa_mqa_decode(
+         q, k_cache, page_table, context_lens, max_model_len, score_scale
+--- a/python/sglang/srt/layers/attention/qsa/qsa_indexer.py
++++ b/python/sglang/srt/layers/attention/qsa/qsa_indexer.py
+@@ -655,13 +655,20 @@
+         max_model_len: int,
+         query_positions: torch.Tensor,
+         sequence_lengths: torch.Tensor,
++        group_rows: int = 1,
+     ) -> torch.Tensor:
++        # mc_topk and fast_topk both clamp every row strictly to compressed_lengths[row],
++        # so the full-matrix -inf fill can be skipped safely on CUDA with block_topk==512.
++        fill_inf = not (q.is_cuda and self.block_topk == 512)
+         logits = qsa_mqa_decode(
+             q,
+             compressed_cache,
+             compressed_page_table,
+             compressed_lengths,
+             max_model_len,
++            group_rows=group_rows,
++            score_heads=self.index_n_heads,
++            fill_inf=fill_inf,
+         )
+         if (
+             logits.is_cuda
+@@ -814,6 +821,12 @@
+             compressed_cache, page_table, compressed_lengths, max_model_len = (
+                 indexer_metadata.get_decode_mqa_inputs(self.layer_id)
+             )
++            # Only group contiguous verify rows belonging to the same request!
++            group_rows = 1
++            if is_target_verify and getattr(forward_batch, "spec_info", None) is not None:
++                dtn = int(getattr(forward_batch.spec_info, "draft_token_num", 1) or 1)
++                if dtn == 4 and q.shape[0] % 4 == 0:
++                    group_rows = 4
+             return self.select_decode_tokens(
+                 q,
+                 compressed_cache,
+@@ -822,6 +835,7 @@
+                 max_model_len,
+                 logical_positions,
+                 indexer_metadata.get_seqlens_int32(),
++                group_rows=group_rows,
+             )
+ 
+         if getattr(indexer_metadata, "prefill_all_visible", False):
+--- a/python/sglang/srt/speculative/eagle_draft_cuda_graph_runner.py
++++ b/python/sglang/srt/speculative/eagle_draft_cuda_graph_runner.py
+@@ -191,9 +191,15 @@
+             extend_seq_lens = torch.ones((self.max_bs,), dtype=torch.int32)
+             topk_p = torch.zeros((self.max_bs, self.topk), dtype=torch.float32)
+             topk_index = torch.zeros((self.max_bs, self.topk), dtype=torch.int64)
++            _hot_tok = getattr(self.eagle_worker, "hot_token_id", None)
++            _draft_vocab_size = (
++                int(_hot_tok.shape[0])
++                if _hot_tok is not None
++                else self.model_runner.model_config.vocab_size
++            )
+             draft_probs = (
+                 torch.zeros(
+-                    (self.max_bs, self.model_runner.model_config.vocab_size),
++                    (self.max_bs, _draft_vocab_size),
+                     dtype=torch.float32,
+                 )
+                 if self.model_runner.server_args.speculative_use_rejection_sampling
+@@ -212,6 +218,7 @@
+             )
+ 
+             self.temperatures = torch.ones((self.max_bs, 1), dtype=torch.float)
++            self.top_ks = torch.full((self.max_bs,), -1, dtype=torch.int32)
+ 
+             if self.require_gathered_buffer:
+                 if self.require_mlp_tp_gather:
+@@ -405,7 +412,7 @@
+         sampling_info = SamplingBatchInfo(
+             temperatures=self.temperatures[:num_seqs],
+             top_ps=torch.ones((num_seqs,), dtype=torch.float),
+-            top_ks=torch.full((num_seqs,), -1, dtype=torch.int32),
++            top_ks=self.top_ks[:num_seqs],
+             min_ps=torch.zeros((num_seqs,), dtype=torch.float),
+             is_all_greedy=False,
+             is_any_greedy=False,
+@@ -612,6 +619,9 @@
+             self.temperatures[:raw_bs].copy_(
+                 forward_batch.sampling_info.temperatures[:raw_bs]
+             )
++            self.top_ks[:raw_bs].copy_(
++                forward_batch.sampling_info.top_ks[:raw_bs]
++            )
+ 
+         # TODO(ch-wan): support num_token_non_padded
+         if self.require_gathered_buffer:
+--- a/python/sglang/srt/speculative/eagle_utils.py
++++ b/python/sglang/srt/speculative/eagle_utils.py
+@@ -1,4 +1,5 @@
+ from __future__ import annotations
++import os
+ 
+ import logging
+ import math
+@@ -768,6 +769,13 @@
+         )
+ 
+         use_rejection_sampling = get_spec().speculative_use_rejection_sampling
++        use_block_verify = (
++            use_rejection_sampling
++            and os.environ.get("QWEN_B_BLOCK_VERIFY", "0").lower()
++            in ("1", "true", "yes", "on")
++            and verify_input.tree_topk == 1
++            and 2 <= verify_input.draft_token_num <= 5
++        )
+ 
+         sampling_fn = (
+             chain_speculative_sampling_triton
+@@ -815,7 +823,22 @@
+             )
+             # Defense-in-depth behind the spec_hook startup allowlist: validate
+             # the actual kernel inputs before the Triton kernel.
+-            if use_rejection_sampling and (
++            if use_block_verify:
++                from sglang.kernels.ops.speculative.block_verify import (
++                    block_verify_chain_triton,
++                    get_full_to_hot,
++                )
++
++                full_to_hot = get_full_to_hot()
++                if draft_probs is None or (
++                    full_to_hot is None
++                    and draft_probs.shape[-1] != target_probs.shape[-1]
++                ):
++                    raise ValueError(
++                        "Block verification requires draft_probs matching either "
++                        "target_vocab or the registered FR-Spec hot vocab map."
++                    )
++            elif use_rejection_sampling and (
+                 draft_probs is None or draft_probs.shape[-1] != target_probs.shape[-1]
+             ):
+                 raise ValueError(
+@@ -831,23 +854,37 @@
+                 candidates=candidates,
+                 device=device,
+             )
+-            sampling_fn(
+-                predicts=predict,  # mutable
+-                accept_index=accept_index,  # mutable
+-                accept_token_num=num_correct_drafts,  # mutable
+-                candidates=candidates,
+-                # kwarg LHS retained as `retrive_*` to match sgl_kernel op schema.
+-                retrive_index=verify_input.retrieve_index,
+-                retrive_next_token=verify_input.retrieve_next_token,
+-                retrive_next_sibling=verify_input.retrieve_next_sibling,
+-                uniform_samples=coins,
+-                uniform_samples_for_final_sampling=coins_for_final_sampling,
+-                target_probs=target_probs,
+-                draft_probs=draft_probs,
+-                threshold_single=get_spec().speculative_accept_threshold_single,
+-                threshold_acc=get_spec().speculative_accept_threshold_acc,
+-                deterministic=True,
+-            )
++            if use_block_verify:
++                block_verify_chain_triton(
++                    predicts=predict,
++                    accept_index=accept_index,
++                    accept_token_num=num_correct_drafts,
++                    candidates=candidates,
++                    retrive_index=verify_input.retrieve_index,
++                    uniform_samples=coins,
++                    uniform_samples_for_final_sampling=coins_for_final_sampling,
++                    target_probs=target_probs,
++                    draft_probs=draft_probs,
++                    full_to_hot=full_to_hot,
++                )
++            else:
++                sampling_fn(
++                    predicts=predict,  # mutable
++                    accept_index=accept_index,  # mutable
++                    accept_token_num=num_correct_drafts,  # mutable
++                    candidates=candidates,
++                    # kwarg LHS retained as `retrive_*` to match sgl_kernel op schema.
++                    retrive_index=verify_input.retrieve_index,
++                    retrive_next_token=verify_input.retrieve_next_token,
++                    retrive_next_sibling=verify_input.retrieve_next_sibling,
++                    uniform_samples=coins,
++                    uniform_samples_for_final_sampling=coins_for_final_sampling,
++                    target_probs=target_probs,
++                    draft_probs=draft_probs,
++                    threshold_single=get_spec().speculative_accept_threshold_single,
++                    threshold_acc=get_spec().speculative_accept_threshold_acc,
++                    deterministic=True,
++                )
+             del (
+                 expanded_temperature,
+                 target_probs,
+--- a/python/sglang/srt/speculative/eagle_worker_v2.py
++++ b/python/sglang/srt/speculative/eagle_worker_v2.py
+@@ -1,3 +1,4 @@
++import os
+ import contextlib
+ import logging
+ import time
+@@ -249,15 +250,39 @@
+                 if self.hot_token_id is not None
+                 else target_vocab_size
+             )
+-            # FIXME: support reduced (hot) draft vocab by scattering draft probs
+-            # into the target vocab via the d2t map before the sampling kernel.
+-            if draft_vocab_size != target_vocab_size:
+-                raise ValueError(
+-                    "--speculative-use-rejection-sampling requires the draft and "
+-                    f"target to share one vocab, but the draft vocab "
+-                    f"({draft_vocab_size}) != target vocab ({target_vocab_size})."
+-                )
++            _b2_enabled = os.environ.get("QWEN_B_BLOCK_VERIFY", "0").lower() in (
++                "1",
++                "true",
++                "yes",
++                "on",
++            )
++            if draft_vocab_size != target_vocab_size:
++                if _b2_enabled and self.hot_token_id is not None:
++                    from sglang.kernels.ops.speculative.block_verify import (
++                        build_full_to_hot_map,
++                        set_full_to_hot,
++                    )
+ 
++                    set_full_to_hot(
++                        build_full_to_hot_map(self.hot_token_id, target_vocab_size)
++                    )
++                    logger.info(
++                        "B2 Block Verification enabled with FR-Spec hot vocab: "
++                        "draft_vocab=%d target_vocab=%d",
++                        draft_vocab_size,
++                        target_vocab_size,
++                    )
++                else:
++                    raise ValueError(
++                        "--speculative-use-rejection-sampling requires the draft and "
++                        f"target to share one vocab, but the draft vocab "
++                        f"({draft_vocab_size}) != target vocab ({target_vocab_size})."
++                    )
++            elif _b2_enabled:
++                from sglang.kernels.ops.speculative.block_verify import set_full_to_hot
++
++                set_full_to_hot(None)
++
+     def init_attention_backends(self):
+         with (
+             self.draft_tp_context(self.draft_runner.tp_group),
+@@ -861,6 +886,7 @@
+                     probs, topk_p, topk_index = sample_draft_proposal(
+                         logits_output.next_token_logits,
+                         forward_batch.sampling_info.temperatures,
++                        top_ks=forward_batch.sampling_info.top_ks,
+                     )
+                     draft_probs_list.append(probs)
+                     forward_batch.positions.add_(1)
+@@ -898,7 +924,10 @@
+ 
+         draft_probs = (
+             torch.stack(draft_probs_list, dim=1)
+-            if get_spec().speculative_use_rejection_sampling
++            if (
++                get_spec().speculative_use_rejection_sampling
++                and all(p is not None for p in draft_probs_list)
++            )
+             else None
+         )
+ 
+@@ -1051,14 +1080,29 @@
+ 
+         # Assemble the next-iter draft spec_info from the extend output.
+         use_rejection_sampling = get_spec().speculative_use_rejection_sampling
+-        probs = renorm_draft_probs(
+-            logits_output.next_token_logits,
+-            batch.sampling_info,
+-            use_rejection_sampling,
+-        )
+-        if use_rejection_sampling:
+-            topk_p, topk_index = fast_sample(probs, num_samples=1)
++        if use_rejection_sampling and not batch.sampling_info.is_all_greedy:
++            probs, topk_p, topk_index = sample_draft_proposal(
++                logits_output.next_token_logits,
++                batch.sampling_info.temperatures,
++                top_ks=batch.sampling_info.top_ks,
++            )
++        elif use_rejection_sampling and self.topk == 1 and not _is_hip:
++            # Fast exact 1-hot proposal for all-greedy batches (skips softmax + fast_sample,
++            # keeps draft_probs non-None so subsequent merge_batch with T>0 requests is safe).
++            topk_index = torch.argmax(
++                logits_output.next_token_logits, dim=-1, keepdim=True
++            )
++            topk_p = torch.ones_like(topk_index, dtype=torch.float32)
++            probs = torch.zeros_like(
++                logits_output.next_token_logits, dtype=torch.float32
++            )
++            probs.scatter_(1, topk_index, 1.0)
+         else:
++            probs = renorm_draft_probs(
++                logits_output.next_token_logits,
++                batch.sampling_info,
++                use_rejection_sampling,
++            )
+             topk_p, topk_index = fast_topk(probs, self.topk, dim=-1)
+         return EagleDraftInput(
+             topk_p=topk_p,
+@@ -1196,11 +1240,28 @@
+             ]
+         # The draft-extend graph only anchors full logits; selected-row topk is
+         # owned by the worker for both graph and eager paths.
+-        if get_spec().speculative_use_rejection_sampling:
++        if (
++            get_spec().speculative_use_rejection_sampling
++            and not batch.sampling_info.is_all_greedy
++        ):
+             ret_draft_probs, ret_topk_p, ret_topk_index = sample_draft_proposal(
+                 draft_logits_output.next_token_logits,
+                 batch.sampling_info.temperatures,
++                top_ks=batch.sampling_info.top_ks,
++            )
++        elif (
++            get_spec().speculative_use_rejection_sampling
++            and self.topk == 1
++            and not _is_hip
++        ):
++            ret_topk_index = torch.argmax(
++                draft_logits_output.next_token_logits, dim=-1, keepdim=True
++            )
++            ret_topk_p = torch.ones_like(ret_topk_index, dtype=torch.float32)
++            ret_draft_probs = torch.zeros_like(
++                draft_logits_output.next_token_logits, dtype=torch.float32
+             )
++            ret_draft_probs.scatter_(1, ret_topk_index, 1.0)
+         elif self.topk == 1 and not _is_hip:
+             # Gated to CUDA: see #26358 — ROCm's argmax tie-break corrupts
+             # MTP draft selection on FP8 logits.
+--- a/python/sglang/srt/speculative/spec_utils.py
++++ b/python/sglang/srt/speculative/spec_utils.py
+@@ -168,15 +168,29 @@
+     return torch.softmax(next_token_logits / sampling_info.temperatures, dim=-1)
+ 
+ 
+-def sample_draft_proposal(next_token_logits: torch.Tensor, temperatures: torch.Tensor):
+-    """Leviathan draft proposal: q = softmax(logits / T), X ~ q.
++def sample_draft_proposal(
++    next_token_logits: torch.Tensor,
++    temperatures: torch.Tensor,
++    top_ks: Optional[torch.Tensor] = None,
++):
++    """Leviathan / Block Verification draft proposal: q = softmax(logits / T), X ~ q.
+ 
+-    Returns (q, q(X), X). The verify's accept test coin*q(X) < p(X) is unbiased
+-    only if q is exactly the distribution X was drawn from, so callers must hand
+-    the returned q (not a recomputed one) to the verify.
++    Local patch (2026-11-30, B2): when `top_ks` is provided, rows with `top_k == 1`
++    (SGLang's representation of greedy `temperature=0`, where `temperature` is set to 1.0!)
++    deterministically select `argmax` and emit an exact 1-hot proposal `q`, preserving
++    100% greedy acceptance length AND mixed greedy+sampled batch exactness with zero
++    branches or host syncs (CUDA-graph safe).
+     """
+     probs = torch.softmax(next_token_logits / temperatures, dim=-1)
+     topk_p, topk_index = fast_sample(probs, num_samples=1)
++    if top_ks is not None:
++        is_greedy = (top_ks == 1).view(-1, 1)
++        greedy_idx = torch.argmax(next_token_logits, dim=-1, keepdim=True)
++        topk_index = torch.where(is_greedy, greedy_idx, topk_index)
++        topk_p = torch.where(is_greedy, torch.ones_like(topk_p), topk_p)
++        # In-place zero greedy rows and scatter 1.0 at greedy_idx (zero extra alloc, CUDA-graph safe)
++        probs.mul_(~is_greedy)
++        probs.scatter_add_(1, greedy_idx, is_greedy.to(probs.dtype))
+     return probs, topk_p, topk_index
+ 
+ 

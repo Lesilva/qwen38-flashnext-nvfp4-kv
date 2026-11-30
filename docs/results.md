@@ -283,3 +283,36 @@ On top of the 2026-11-24 production configuration (`optional-wide-verify` + 3-st
 
 - **C1 geomean 1.117** (Chinese 1.117, English 1.155, Code 1.117, Tool 1.078), **overall 32-case geomean 1.036**, minimum `0.988` (`chinese-c12`).
 - **Full suite:** functional 22/22, Responses 5/5, concurrency 149 reqs / 9 groups pass (`1,384.7 tok/s` at C16 short), 490K three-needle pass (TTFT **51.03 s** vs `52.1 s`), 480K main + 15 subagents (TTFT **57.43 s** vs `58.3 s`, subagent max stall **0.288 s**, warm resume 479,040 cached TTFT **1.45 s**), stress 768 reqs / 0 errors / 0 retractions, 24-window paired NLL (`8K +0.0006 ± 0.0093`, `32K +0.0335 ± 0.0757`, `128K +0.0336 ± 0.0451`, no significant regression), #17 probe `0.0539` & ring probe `0.0628` (0 mismatch), minimum free VRAM **3,065 MiB** (startup available 4.40 GiB, container RAM peak 52.04 GiB, 350 W compliant).
+
+## 12. Grouped QSA decode MQA, FR-Spec Block Verification & prefill/TTFT (`optional-decode-prefill-bv`, Pennyroyal 3.1.5, production since 2026-11-30)
+
+Built on top of the 2026-11-29 `DP` production stack (`qfuse moe` + 3 env flags + `0005`), patch `0006` (`optional-decode-prefill-bv`) adds four independently env-gated, lossless optimizations validated in two stages (offline SM120 microbenchmarks + served A/B on 1× RTX PRO 6000, 350 W cap, 524K YaRN, 1.5M NVFP4 KV pool, 16 streams, mixed-96K FR-Spec NEXTN-3).
+
+### Offline verification & rejected candidates (Stage 1)
+
+- **A0 (`QWEN_A_MQA_DEC_GRP=1`, SGLang `#46631` adapted for SM120 `page_size=64`):** Zero-copy 4-row grouped QSA decode MQA shares compressed-K HBM reads across the 4 NEXTN verify rows of each request (4× less KCache bandwidth, eliminates 50% head zero-padding + `-inf` fill before `mc_topk`/`fast_topk`). Bit-exact vs stock (`torch.equal == True`, `tests/test_qsa_mqa_grouped_decode.py`). CUDA-graph replay across 8K–512K × C1–C16: **1.98×–3.21× faster** with zero regressions (`64K C16`: 39.2 → 14.4 µs; `256K C16`: 145.8 → 45.4 µs, **-1.205 ms/step** across 12 QSA layers; `512K C16`: 295.5 → 95.4 µs, **-2.401 ms/step**).
+- **B2 (`QWEN_B_BLOCK_VERIFY=1` + `--speculative-use-rejection-sampling`, Sun et al. ICLR 2025 Algorithm 2):** Stock `--speculative-use-rejection-sampling` rejects FR-Spec compressed draft vocabularies (`98,304 != 248,320`), forcing all `temperature > 0` traffic onto `target_only`. A 1 MB `full_to_hot[248320]` inverse map + 2-kernel Split-V (`NUM_SPLITS=16`) CUDA-graph-safe Triton kernel (`kernels/ops/speculative/block_verify.py`, `tests/test_block_verify.py`) preserves the exact target autoregressive law (**float64 exact enumeration L1 = `1.32e-16` full / `1.69e-16` hot-96K**, GPU parity 8/8) in **25.1–26.6 µs** (all-accept) / **35.6–37.2 µs** (worst-case reject) across `bs=1..16`. Draft-side branchless `top_k == 1` greedy handling + all-greedy 1-hot fast path preserves `T=0` throughput and mixed-batch exactness.
+- **A1 (`QWEN_A_FAST_CHAT=1`, SGLang `#53103`):** Skips redundant `tokenizer.decode` → `TokenizerManager` re-encode on text-only Chat/Responses requests for multimodal checkpoints. Real Qwen3.8 tokenizer CPU savings (exact round-trip): **-11.7 ms** (16K), **-49.1 ms** (64K), **-95.5 ms** (128K), **-223.0 ms** (256K).
+- **A4 (`QWEN_A_GDN_PREFILL=1`, SGLang `#53103`):** `layernorm_gated` `save_stats=False` (`max_abs_err = 0.0`, **1.55×** at `M=2048` / **1.84×** at `M=4096`) + 4-in-1 `fused_gdn_prefill_prep(..., exp_g=True)` (**1.32×** at `M=2048`, fuses QKV split + GDN gating + FP32 `exp(g)`/`beta` for FlashInfer GDN prefill) + FlashInfer GCD checkpoint coarsening.
+- **Rejected after SM120 measurement (not shipped):**
+  - **A3 (`hc_combine + grouped_gemma_rmsnorm` fusion, both Triton and custom CUDA JIT):** At `M=2048` (production chunk size), the 40 MB combined tensor stays completely resident inside the RTX PRO 6000's 96 MB L2 cache; fusing increased register pressure and L2 write pressure, regressing latency (`85.4 → 97.2 µs`, 0.88×). Dropped.
+  - **B1 (hardware FP8→BF16 PTX audit):** Disassembling SM120 PTX confirmed Triton 3.7.1 already emits native `cvt.rn.f16x2.e4m3x2` (`prmt.b32 = 0`, `lop3.b32 = 0`) for both `hillclimb_wide_gemm` and `w8a16_gemv`. Closed.
+
+### Served A/B on 1× RTX PRO 6000 (vs 2026-11-29 `DP` production)
+
+| Workload | 2026-11-29 `DP` | 2026-11-30 `DP + 0006` | Delta |
+|---|---:|---:|---:|
+| `T=0.7, top_p=0.95` C1 (sampled chat) | 227.9 tok/s (`acc=2.175`) | **244.0–254.3 tok/s** (`acc=2.375–2.400`) | **+7.1% to +11.6%** |
+| `T=0.7, top_p=0.95` C8 (8 streams, creative) | 662.2 tok/s (`94.2/req`) | **780.3 tok/s** (`104.1/req`) | **+17.8%** |
+| `T=0.7, top_p=0.95` C8 (8 streams, technical) | 922.1 tok/s (`acc=2.125`) | **976.6 tok/s** (`acc=2.556`) | **+5.9%** (`+20.3%` acc) |
+| `T=1.0, top_p=1.00` C1 (high-entropy) | 204.1 tok/s (`acc=1.825`) | **233.3–242.6 tok/s** (`acc=2.250–2.425`) | **+14.3% to +18.9%** (`+23–33%` acc) |
+| `T=1.0, top_p=1.00` C8 (8 streams) | 705.4 tok/s (`acc=1.967`) | **778.9 tok/s** (`acc=2.214`) | **+10.4%** (`+12.6%` acc) |
+| `T=0.0` C1 48.5K decode | 272.3 tok/s | **283.3 tok/s** | **+4.0%** |
+| `T=0.0` C1 190K / 380K prefill | 11,496 / 10,707 tok/s | **11,662 / 10,859 tok/s** | **+1.4% / +1.4%** |
+| `T=0.0` C1 380K decode | 258.2 tok/s | **262.2 tok/s** | **+1.5%** |
+| `T=0.0` C4 @ 193K (770K KV) wall / TTFT | 74.45 s / 46.81 s | **71.77 s / 43.56 s** | **-2.68 s / -6.9% TTFT** |
+| `T=0.0` C8 @ 193K (1.55M full KV) per-req | 41.6 tok/s | **42.5 tok/s** | **+2.2%** (0 OOM) |
+| `T=0.0` C1 short (256 tok) | 351.4 tok/s | **351.6 / 353.9 / 350.6 tok/s** | **0.0% (no regression)** |
+| Mixed batch (2× `T=0` + 2× `T=0.7`) | pass | **pass (`T=0` exact match, `acc=3.033`)** | stable |
+
+Startup free VRAM on the promoted container: **4,097 MiB** (350 W compliant).

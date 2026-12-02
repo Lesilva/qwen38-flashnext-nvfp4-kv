@@ -316,3 +316,39 @@ Built on top of the 2026-11-29 `DP` production stack (`qfuse moe` + 3 env flags 
 | Mixed batch (2× `T=0` + 2× `T=0.7`) | pass | **pass (`T=0` exact match, `acc=3.033`)** | stable |
 
 Startup free VRAM on the promoted container: **4,097 MiB** (350 W compliant).
+
+## 13. Pennyroyal 3.1.7 rebase, `qfuse` D2, fused draft sampler, sparse GQA, 6-in-1 GDN & #168 EOS guard (production since 2026-12-01)
+
+Rebased the complete overlay stack onto **Pennyroyal 3.1.7** (`ghcr.io/jpezzulli/sglang-rtxpro6000@sha256:135cd55bc1d399631c62365135338d8904cbf9734c1602b9787b90b19b847a8d`) and added `optional-fused-draft-prefill-eos` (`patches/pennyroyal-3.1.7/0005`) plus `extras/qfuse` D2 (`QFUSE_MOE_MAX_T=12`). Pennyroyal 3.1.7 brings native Anthropic `/v1/messages` thinking + `display: "updates"` and upstream relative MQA prefill split-K (eliminating the separate `0003` split-K patch; `QWEN_P_MQA_FUSED=1` is rebased onto 3.1.7's relative MQA kernel inside `0004`).
+
+### Stage 1 offline SM120 verification & retired tracks (`tests/test_v317_bundle.py`, 7/7 PASS)
+
+- **D2 (`extras/qfuse` `QFUSE_MOE_MAX_T`):** Templated `qf_moe.cu` for `MAXT ∈ {8, 16}` (`T ≤ 8` bit-identical to `MAXT=8`; `qfuse` source SHA-256 contract check passes unchanged on Pennyroyal 3.1.7; accuracy vs FlashInfer CUTLASS `rel_l2 = 0.0026–0.0027` at `T=4/8/12/16`). **512-expert real-traffic crossover finding:** synthetic 192-expert microbenchmarks favored `M=16` (1.20×), but real 512-expert serving activates ~137 unique experts at `M=16` (C4) and regresses **−9.8% to −14.4%**. Setting **`QFUSE_MOE_MAX_T=12`** captures the full C3 (`M=12`, **+5.5% to +10.3%**) speedup while leaving C4 (`M=16`) on CUTLASS with zero regression.
+- **D3 (`QWEN_D3_FUSED_DRAFT_SAMPLE=1`):** 2-kernel Split-V (`NUM_SPLITS=16`) fused draft sampler for 96K FR-Spec draft vocabularies (`kernels/ops/speculative/fused_draft_sample.py`). Greedy rows are bit-exact (`torch.equal`); sampled rows match reference (`max_diff = 1.27e-4`). **4.71×–5.14× speedup** (`67.6–79.9 µs → 14.3–16.4 µs`).
+- **P1 (`QWEN_P1_SPARSE_GQA_OPT=1`):** Coalesced K load + SM120-tuned `sparse_gqa` (`BN=32, W=4, S=3`) + batch-level QSA metadata cache (eliminates 23–24 host syncs per prefill chunk) + fused vectorized K+V `nvfp4_gather_dequant_kv` (bit-exact vs separate K and V gathers, `sparse_gqa max_diff = 0.00e+00`, **1.19×–1.22×** kernel speedup).
+- **P2 (`QWEN_P2_GDN_6IN1=1`):** 6-in-1 GDN prefill prep fusing in-register `l2norm(q/k)` into `fused_gdn_prefill_prep` (bit-exact `torch.equal` vs 4-in-1 + `l2norm_fwd`, **2.54× faster** at `M=2048`: `39.5 → 15.5 µs` across 36 GDN layers).
+- **S (`QWEN_S_REASONING_EOS_GUARD=1`, Pennyroyal `#168`):** Suppresses bare model EOS before `</think>` completes (`_is_reasoning_over == False`) while preserving explicit user `stop_token_ids` and non-reasoning requests (7/7 unit cases pass).
+- **Retired offline (not shipped):**
+  - **D1 (`qf_router.cu`):** Pennyroyal 3.1.5/3.1.7 already ships a hand-crafted SM120 32-bit packed-key `moe_router_softmax_fast.py` (`2.1 µs` + PDL overlapped with cuBLAS BF16 `F.linear`, totaling `6.2 µs/layer = 0.30 ms/step` across 49 layers).
+  - **P1-direct (`_sparse_gqa_chunk_prefill_nvfp4`):** Dequantizing NVFP4 inside the attention inner loop repeats E2M1 software dequant 4.5×–64× per KV token and spills registers (~5× slower than gathering to FP8 scratch first).
+  - **`--speculative-num-steps 4` (5 draft tokens):** Tested in Stage 2 and decisively slower than 3 steps across every concurrency (`T=0` C1 −15.1%, C3 −12.0%, C8 −11.4%; `T=0.7` C1 −9.3%, C8 −8.4%) because it disables A0 4-row grouping (`dtn==4`) and exceeds the 64-row wide-verify cap at C16. Locked to 3 steps.
+
+### Stage 2 served A/B on 1× RTX PRO 6000 (350 W, vs 2026-11-30 Pennyroyal 3.1.5 production)
+
+| Workload | 2026-11-30 (3.1.5) | 2026-12-01 (3.1.7 + D2`12`/D3/P1/P2/`#168`) | Delta |
+|---|---:|---:|---:|
+| `T=0.0` C1 (short) | 281.1 tok/s | **288.0 tok/s** | **+2.5%** |
+| `T=0.0` C3 (3 streams, `M=12` D2 sweet spot) | 556.5 tok/s | **555.1–590.6 tok/s** | **up to +6.1%** |
+| `T=0.0` C4 (4 streams, `M=16` CUTLASS) | 667.1 tok/s (`176.9/req`) | **657.0 tok/s** (`176.7/req`) | parity |
+| `T=0.0` C8 (8 streams) | 949.4 tok/s | **1,007.1–1,030.9 tok/s** | **+6.1% to +8.6%** |
+| `T=0.7, top_p=0.95` C3 | 493.3 tok/s | **544.0 tok/s** (`+6.1%/req`) | **+10.3%** |
+| `T=0.7, top_p=0.95` C4 | 641.8 tok/s | **657.2 tok/s** | **+2.4%** |
+| `T=0.7, top_p=0.95` C8 | 936.8 tok/s | **959.5–966.7 tok/s** | **+2.4% to +3.2%** |
+| Mixed batch (2× `T=0` + 2× `T=0.7`) | pass | **pass (`greedy_pair_exact=True`)** | exact |
+| 359K cold decode | 264.8 tok/s | **272.5–285.1 tok/s** | **+2.9% to +7.7%** |
+| 90K warm cold prefill | 7.45 s | **7.44 s** (`12,065 tok/s`) | parity |
+| C4 207K cached + 7.5K fresh avg TTFT | 2.267 s | **2.180–2.252 s** | **-0.7% to -3.8%** |
+| 471K needle retrieval (`471,103 tok`) | — | **PASS (`46.04 s` = `10,232 tok/s`, decode `239.5 tok/s`)** | exact hit |
+| Anthropic `/v1/messages` (`thinking` + `display:"updates"`) | N/A | **HTTP 200 (`['thinking', 'text']`)** | native 3.1.7 |
+
+Startup free VRAM on the promoted container: **3,227 MiB** (350 W compliant; `qfuse` `moe.verified=49, moe.rejected=0, moe.fast_wide>0`; Docker `--health-cmd` pointed to `:30000/health` to override 3.1.7's default `:8000` probe).

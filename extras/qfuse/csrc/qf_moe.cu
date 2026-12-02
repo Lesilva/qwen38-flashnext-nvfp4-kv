@@ -1,16 +1,6 @@
-// Modified for qfuse (2026-11-14): persistent scratch moved to nvfp4_moe_prealloc(); see the two 'qfuse change' notes.
+// Modified for qfuse D2 (2026-12-01): templated MAXT in {8, 16} to extend decode-size NVFP4 W4A4 MoE
+// from C1/C2 (T<=8) through C3/C4 (T=9..16), keeping T<=8 bit-identical to MAXT=8.
 // Original: SSHdotCodes/qwen-3.8-flash-next-pro6000 serve/qwenfast/qf_moe.cu @ b19f075 (Apache-2.0).
-// Decode-size NVFP4 (W4A4) mixture-of-experts for Qwen3.8-Flash-Next on SM120: 1..8 tokens, top-10 of 512.
-// Same quantization recipe as FlashInfer's CUTLASS MoE (TensorRT-LLM kernels): activations are quantized
-// to e2m1 with e4m3 block scales (16 elements) using the fast-math reciprocal recipe; gemm1 output is
-// rounded to bf16, SwiGLU silu(gate) * up is rounded to bf16 and re-quantized before gemm2.
-// Products of two e2m1 codes are small integers (after x2 scaling), so each 16-element block sum is
-// computed exactly with dp4a and scaled by both e4m3 block scales, as the block-scaled MMA does.
-//
-//   gemm1 : one CTA per (top-k position, 16-row block); positions that repeat an earlier expert exit,
-//           so every selected expert is read once; x -> FP4 for the routed tokens; SwiGLU; h -> FP4
-//   gemm2 : one CTA per (expert, 128 output rows); the last CTA per row tile sums in top-k order
-// h is stored per (first top-k position of the expert, token), so no routing pass is needed between.
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -19,11 +9,11 @@
 
 namespace {
 
-constexpr int H = 2560, I = 640, TOPK = 10, MAXT = 8, MAXSLOT = MAXT * TOPK;
+constexpr int H = 2560, I = 640, TOPK = 10;
+constexpr int MAXT_CAP = 16;
 constexpr int HB = H / 16, IB = I / 16;          // 160, 40 scale blocks per row
 constexpr int HQ = HB / 4, IQ = IB / 4;          // 40, 10 quads (64 elements) per row
 constexpr int W13_ROWS = 2 * I;                  // [up; gate]
-
 
 __device__ __forceinline__ float rcp_approx(float x) {
     float y;
@@ -31,7 +21,6 @@ __device__ __forceinline__ float rcp_approx(float x) {
     return y;
 }
 
-// e4m3 (round-to-nearest, satfinite) of a positive value; returns the code and its float value.
 __device__ __forceinline__ uint8_t to_e4m3(float v, float & back) {
     const __nv_fp8_e4m3 t = __nv_fp8_e4m3(v);
     back = static_cast<float>(t);
@@ -44,7 +33,6 @@ __device__ __forceinline__ float e4m3_to_float(uint32_t code) {
     return static_cast<float>(t);
 }
 
-// 16 values -> 8 bytes of e2m1 codes (low nibble = even element) + e4m3 scale, FlashInfer fast-math recipe.
 __device__ __forceinline__ uint2 quant16(const float (&v)[16], float gs, float & sf_val) {
     float amax = 0.f;
 #pragma unroll
@@ -70,7 +58,6 @@ __device__ __forceinline__ uint2 quant16(const float (&v)[16], float gs, float &
     return make_uint2(w[0], w[1]);
 }
 
-// 8 e2m1 codes in one word -> int8 values x2 ({0,1,2,3,4,6,8,12} with sign), split even/odd elements.
 __device__ __forceinline__ int2 fp4x8_to_i8(uint32_t q) {
     constexpr uint32_t t0 = 0x03020100u, t1 = 0x0C080604u, t2 = 0xFDFEFF00u, t3 = 0xF4F8FAFCu;
     const uint32_t sel = 0x32103210u | ((q & 0x88888888u) >> 1);
@@ -85,13 +72,10 @@ __device__ __forceinline__ int2 fp4x8_to_i8(uint32_t q) {
     return make_int2((int) __byte_perm(tmp[0], tmp[1], 0x6420), (int) __byte_perm(tmp[0], tmp[1], 0x7531));
 }
 
-// swizzled 128x4 block-scale layout (sglang swizzle_blockscale): 4 consecutive blocks of one row
 __device__ __forceinline__ size_t sf_quad_offset(int row, int quad, int kq) {
     return ((size_t) (row >> 7) * kq + quad) * 512 + (row & 31) * 16 + ((row & 127) >> 5) * 4;
 }
 
-
-// ------------------------------------------------------------------------------------------------
 constexpr int G1_THREADS = 128;
 
 __device__ __forceinline__ void quant_x_block(const __nv_bfloat16 * __restrict__ src, float gs, int2 * dst8, float & sf) {
@@ -109,29 +93,33 @@ __device__ __forceinline__ void quant_x_block(const __nv_bfloat16 * __restrict__
     dst8[1] = fp4x8_to_i8(q.y);
 }
 
-// grid: T*TOPK positions x 40 blocks of 16 intermediate rows. Local rows 0-15 = up, 16-31 = gate.
+template <int MAXT>
 __global__ void __launch_bounds__(G1_THREADS) moe_gemm1_kernel(
         const __nv_bfloat16 * __restrict__ x, int T, const int * __restrict__ ids,
         const uint8_t * __restrict__ w13, const uint8_t * __restrict__ w13_sf, const float * __restrict__ g1_alpha,
         const float * __restrict__ a1_gs_p, const float * __restrict__ a2_gs_p, int n_experts, int a1_stride, int a2_stride,
         uint32_t * __restrict__ hq, float * __restrict__ hsf) {
-    extern __shared__ int2 s_x[];                // [T_e][H / 8] int8 x2 split, then [T_e][HB] floats
+    constexpr int MAXSLOT = MAXT * TOPK;
+    extern __shared__ int2 s_x[];
     __shared__ int s_ids[MAXSLOT];
     __shared__ unsigned s_mask;
     __shared__ float s_dot[32][MAXT];
     __shared__ float s_act[MAXT][16];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int n = T * TOPK, pos = blockIdx.x / (I / 16), jt = blockIdx.x % (I / 16);
-    asm volatile("griddepcontrol.wait;" ::: "memory");   // router outputs (programmatic dependent launch)
-    if (tid < n) s_ids[tid] = ids[tid];
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+    for (int idx = tid; idx < n; idx += G1_THREADS) s_ids[idx] = ids[idx];
     if (tid == 0) s_mask = 0;
     __syncthreads();
     asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
     const int e = s_ids[pos];
-    if (e < 0 || e >= n_experts) return;                          // padded token
-    if (__syncthreads_or(tid < pos && s_ids[tid] == e)) return;   // an earlier position owns this expert
+    if (e < 0 || e >= n_experts) return;
+    bool dup = false;
+    for (int idx = tid; idx < pos; idx += G1_THREADS) {
+        if (s_ids[idx] == e) dup = true;
+    }
+    if (__syncthreads_or(dup)) return;
 
-    // weight loads first: they depend only on the expert
     const int r = warp * 8 + (lane >> 2), q0 = lane & 3;
     const int grow = (r < 16 ? 0 : I) + jt * 16 + (r & 15);
     const uint8_t * wrow = w13 + ((size_t) e * W13_ROWS + grow) * (H / 2);
@@ -146,7 +134,9 @@ __global__ void __launch_bounds__(G1_THREADS) moe_gemm1_kernel(
         wv[i][1] = __ldcs(p + 1);
         sv[i] = __ldg(reinterpret_cast<const unsigned int *>(sfe + sf_quad_offset(grow, q, HQ)));
     }
-    if (tid < n && s_ids[tid] == e) atomicOr(&s_mask, 1u << (tid / TOPK));
+    for (int idx = tid; idx < n; idx += G1_THREADS) {
+        if (s_ids[idx] == e) atomicOr(&s_mask, 1u << (idx / TOPK));
+    }
     __syncthreads();
     const unsigned mask = s_mask;
     const int te = __popc(mask);
@@ -202,7 +192,6 @@ __global__ void __launch_bounds__(G1_THREADS) moe_gemm1_kernel(
         if (q0 == 0) s_dot[r][rk] = v * alpha;
     }
     __syncthreads();
-    // SwiGLU on bf16-rounded gemm1 outputs; result rounded to bf16 before quantization
     for (int c = tid; c < 16 * te; c += G1_THREADS) {
         const int j = c & 15, rk = c >> 4;
         const float up = __bfloat162float(__float2bfloat16(s_dot[j][rk]));
@@ -227,17 +216,15 @@ __global__ void __launch_bounds__(G1_THREADS) moe_gemm1_kernel(
     }
 }
 
-// ------------------------------------------------------------------------------------------------
-// gemm2: one CTA per (top-k position, 128 output rows); positions that repeat an earlier expert exit.
-// 8 warps x 16 rows, 2 lanes per row, 5 quads (64 elements) each. Each CTA writes its weighted partial
-// rows; the last CTA of a row tile adds them in top-k order (deterministic) and writes bf16.
 constexpr int G2_THREADS = 256, G2_ROWS = 128, G2_TILES = H / G2_ROWS;
 
+template <int MAXT>
 __global__ void __launch_bounds__(G2_THREADS) moe_gemm2_kernel(
         int T, const int * __restrict__ ids, const float * __restrict__ tw,
         const uint32_t * __restrict__ hq, const float * __restrict__ hsf,
         const uint8_t * __restrict__ w2, const uint8_t * __restrict__ w2_sf, const float * __restrict__ g2_alpha,
         float * __restrict__ part_out, unsigned * __restrict__ done, __nv_bfloat16 * __restrict__ out, int n_experts) {
+    constexpr int MAXSLOT = MAXT * TOPK;
     __shared__ int s_ids[MAXSLOT], s_fpos[MAXSLOT];
     __shared__ unsigned s_mask;
     __shared__ float s_w[MAXT];
@@ -267,7 +254,6 @@ __global__ void __launch_bounds__(G2_THREADS) moe_gemm2_kernel(
         wv[i][1] = __ldcs(p + 1);
         sv[i] = __ldg(reinterpret_cast<const unsigned int *>(sfe + sf_quad_offset(grow, q, IQ)));
     }
-    // first position of every selection (for the tile reduction) and this expert's tokens
     int fp = -1;
     if (tid < n) {
         const int ej = s_ids[tid];
@@ -283,7 +269,7 @@ __global__ void __launch_bounds__(G2_THREADS) moe_gemm2_kernel(
         }
     }
     const int n_active = __syncthreads_count(tid < n && fp == tid);
-    asm volatile("griddepcontrol.wait;" ::: "memory");   // gemm1's h (programmatic dependent launch)
+    asm volatile("griddepcontrol.wait;" ::: "memory");
     const unsigned mask = s_mask;
     const int te = __popc(mask);
     for (int c = tid; c < te * (I / 8); c += G2_THREADS) {
@@ -343,7 +329,6 @@ __global__ void __launch_bounds__(G2_THREADS) moe_gemm2_kernel(
         m &= m - 1;
         if (q0 == 0) part_out[((size_t) pos * MAXT + t) * H + grow] = v * alpha * s_w[t];
     }
-    // last CTA of this row tile: sum the partials in top-k order, write bf16, re-arm the counter
     __threadfence();
     __syncthreads();
     if (tid == 0) s_last = atomicAdd(done + tile, 1u) == (unsigned) n_active - 1;
@@ -369,51 +354,22 @@ __global__ void __launch_bounds__(G2_THREADS) moe_gemm2_kernel(
     }
 }
 
-}  // namespace
-
-// x [T, 2560] bf16 (T <= 8); topk_ids [T, 10] int32; topk_w [T, 10] fp32;
-// w13 [E, 1280, 1280] uint8 ([up; gate]); w13_sf swizzled e4m3 [E, 1280, 160]; g1_alpha [E];
-// w2 [E, 2560, 320] uint8; w2_sf swizzled e4m3 [E, 2560, 40]; g2_alpha [E]; a1_gs / a2_gs fp32 scalars or per-expert vectors (device).
-static at::Tensor g_part_out, g_done;   // persistent: counters are re-armed by the kernel itself
-
-// qfuse change (2026-11-14): explicit one-time allocation of the persistent scratch (about 6.5 MB).
-bool nvfp4_moe_prealloc(const at::Tensor & like) {
-    if (g_part_out.defined() && g_part_out.device() == like.device()) return false;
-    auto opts = like.options();
-    g_part_out = at::empty({(int64_t) MAXSLOT * MAXT * H}, opts.dtype(at::kFloat));
-    g_done = at::zeros({G2_TILES}, opts.dtype(at::kInt));
-    return true;
-}
-
-at::Tensor nvfp4_moe_decode(const at::Tensor & x, const at::Tensor & topk_ids, const at::Tensor & topk_w,
-                            const at::Tensor & w13, const at::Tensor & w13_sf, const at::Tensor & g1_alpha,
-                            const at::Tensor & a1_gs, const at::Tensor & w2, const at::Tensor & w2_sf,
-                            const at::Tensor & g2_alpha, const at::Tensor & a2_gs, bool pdl) {
-    const int T = x.size(0);
-    TORCH_CHECK(T >= 1 && T <= MAXT && x.size(1) == H && x.scalar_type() == at::kBFloat16 && x.is_contiguous());
-    TORCH_CHECK(topk_ids.scalar_type() == at::kInt && topk_ids.size(0) == T && topk_ids.size(1) == TOPK && topk_ids.is_contiguous());
-    TORCH_CHECK(topk_w.scalar_type() == at::kFloat && topk_w.is_contiguous());
-    TORCH_CHECK(w13.size(1) == W13_ROWS && w13.size(2) == H / 2 && w2.size(1) == H && w2.size(2) == I / 2);
-    TORCH_CHECK(w13_sf.numel() == w13.size(0) * W13_ROWS * HB && w2_sf.numel() == w2.size(0) * H * IB);
-    TORCH_CHECK(w13.size(0) == w2.size(0) && g1_alpha.numel() == w13.size(0) && g2_alpha.numel() == w13.size(0));
-    TORCH_CHECK(a1_gs.scalar_type() == at::kFloat && a2_gs.scalar_type() == at::kFloat && (a1_gs.numel() == 1 || a1_gs.numel() == w13.size(0)) && (a2_gs.numel() == 1 || a2_gs.numel() == w13.size(0)));
-    const c10::cuda::CUDAGuard guard(x.device());
-    cudaStream_t s = at::cuda::getCurrentCUDAStream();
+template <int MAXT>
+void launch_moe_impl(
+        const at::Tensor & x, int T, const at::Tensor & topk_ids, const at::Tensor & topk_w,
+        const at::Tensor & w13, const at::Tensor & w13_sf, const at::Tensor & g1_alpha,
+        const at::Tensor & a1_gs, const at::Tensor & w2, const at::Tensor & w2_sf,
+        const at::Tensor & g2_alpha, const at::Tensor & a2_gs, bool pdl,
+        at::Tensor & part_out, at::Tensor & done, at::Tensor & out, cudaStream_t s) {
     auto opts = x.options();
-    auto hq = at::empty({T * TOPK * MAXT * (I / 8)}, opts.dtype(at::kInt));
-    auto hsf = at::empty({T * TOPK * MAXT * IB}, opts.dtype(at::kFloat));
-    auto out = at::empty({T, H}, opts);
-    // qfuse change (2026-11-14): the persistent scratch is allocated by nvfp4_moe_prealloc() before any
-    // CUDA graph capture instead of lazily here, so a capture never owns it.
-    TORCH_CHECK(g_part_out.defined() && g_part_out.device() == x.device(), "nvfp4_moe_prealloc() was not called");
-    at::Tensor & part_out = g_part_out;
-    at::Tensor & done = g_done;
+    auto hq = at::empty({(int64_t)T * TOPK * MAXT * (I / 8)}, opts.dtype(at::kInt));
+    auto hsf = at::empty({(int64_t)T * TOPK * MAXT * IB}, opts.dtype(at::kFloat));
     const int g1_smem = T * ((H / 8) * (int) sizeof(int2) + HB * (int) sizeof(float));
-    static bool attr = false;
-    if (!attr) {
-        cudaFuncSetAttribute(moe_gemm1_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+    static bool attr_set = false;
+    if (!attr_set) {
+        cudaFuncSetAttribute(moe_gemm1_kernel<MAXT>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                              MAXT * ((H / 8) * (int) sizeof(int2) + HB * (int) sizeof(float)));
-        attr = true;
+        attr_set = true;
     }
     cudaLaunchAttribute lattr[1];
     lattr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
@@ -426,12 +382,12 @@ at::Tensor nvfp4_moe_decode(const at::Tensor & x, const at::Tensor & topk_ids, c
         cfg.stream = s;
         cfg.attrs = lattr;
         cfg.numAttrs = 1;
-        C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, moe_gemm1_kernel, (const __nv_bfloat16 *) x.data_ptr(), T,
+        C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, moe_gemm1_kernel<MAXT>, (const __nv_bfloat16 *) x.data_ptr(), T,
                                           (const int *) topk_ids.data_ptr<int>(), (const uint8_t *) w13.data_ptr(),
                                           (const uint8_t *) w13_sf.data_ptr(), (const float *) g1_alpha.data_ptr<float>(),
                                           (const float *) a1_gs.data_ptr<float>(), (const float *) a2_gs.data_ptr<float>(),
-                                          (int) w13.size(0), a1_gs.numel() == 1 ? 0 : 1, a2_gs.numel() == 1 ? 0 : 1, reinterpret_cast<uint32_t *>(hq.data_ptr<int>()),
-                                          hsf.data_ptr<float>()));
+                                          (int) w13.size(0), a1_gs.numel() == 1 ? 0 : 1, a2_gs.numel() == 1 ? 0 : 1,
+                                          reinterpret_cast<uint32_t *>(hq.data_ptr<int>()), hsf.data_ptr<float>()));
     }
     cudaLaunchConfig_t cfg = {};
     cfg.gridDim = dim3(T * TOPK * G2_TILES);
@@ -439,15 +395,50 @@ at::Tensor nvfp4_moe_decode(const at::Tensor & x, const at::Tensor & topk_ids, c
     cfg.stream = s;
     cfg.attrs = lattr;
     cfg.numAttrs = 1;
-    const uint32_t * hq_p = reinterpret_cast<const uint32_t *>(hq.data_ptr<int>());
-    const float * hsf_p = hsf.data_ptr<float>();
-    const uint8_t * w2_p = reinterpret_cast<const uint8_t *>(w2.data_ptr());
-    const uint8_t * w2sf_p = reinterpret_cast<const uint8_t *>(w2_sf.data_ptr());
-    unsigned * done_p = reinterpret_cast<unsigned *>(done.data_ptr<int>());
-    __nv_bfloat16 * out_p = reinterpret_cast<__nv_bfloat16 *>(out.data_ptr());
-    C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, moe_gemm2_kernel, T, (const int *) topk_ids.data_ptr<int>(),
-                                      (const float *) topk_w.data_ptr<float>(), hq_p, hsf_p, w2_p, w2sf_p,
-                                      (const float *) g2_alpha.data_ptr<float>(), part_out.data_ptr<float>(), done_p,
-                                      out_p, (int) w2.size(0)));
+    C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, moe_gemm2_kernel<MAXT>, T, (const int *) topk_ids.data_ptr<int>(),
+                                      (const float *) topk_w.data_ptr<float>(),
+                                      reinterpret_cast<const uint32_t *>(hq.data_ptr<int>()), hsf.data_ptr<float>(),
+                                      (const uint8_t *) w2.data_ptr(), (const uint8_t *) w2_sf.data_ptr(),
+                                      (const float *) g2_alpha.data_ptr<float>(), part_out.data_ptr<float>(),
+                                      reinterpret_cast<unsigned *>(done.data_ptr<int>()),
+                                      (__nv_bfloat16 *) out.data_ptr(), (int) w13.size(0)));
+}
+
+}  // namespace
+
+static at::Tensor g_part_out, g_done;
+static int g_maxt_alloc = 0;
+
+bool nvfp4_moe_prealloc(const at::Tensor & like, int max_t) {
+    max_t = (max_t <= 8) ? 8 : MAXT_CAP;
+    if (g_part_out.defined() && g_part_out.device() == like.device() && g_maxt_alloc >= max_t) return false;
+    auto opts = like.options();
+    g_part_out = at::empty({(int64_t) max_t * TOPK * max_t * H}, opts.dtype(at::kFloat));
+    g_done = at::zeros({G2_TILES}, opts.dtype(at::kInt));
+    g_maxt_alloc = max_t;
+    return true;
+}
+
+at::Tensor nvfp4_moe_decode(const at::Tensor & x, const at::Tensor & topk_ids, const at::Tensor & topk_w,
+                            const at::Tensor & w13, const at::Tensor & w13_sf, const at::Tensor & g1_alpha,
+                            const at::Tensor & a1_gs, const at::Tensor & w2, const at::Tensor & w2_sf,
+                            const at::Tensor & g2_alpha, const at::Tensor & a2_gs, bool pdl) {
+    const int T = x.size(0);
+    TORCH_CHECK(T >= 1 && T <= MAXT_CAP && x.size(1) == H && x.scalar_type() == at::kBFloat16 && x.is_contiguous());
+    TORCH_CHECK(topk_ids.scalar_type() == at::kInt && topk_ids.size(0) == T && topk_ids.size(1) == TOPK && topk_ids.is_contiguous());
+    TORCH_CHECK(topk_w.scalar_type() == at::kFloat && topk_w.is_contiguous());
+    TORCH_CHECK(w13.size(1) == W13_ROWS && w13.size(2) == H / 2 && w2.size(1) == H && w2.size(2) == I / 2);
+    TORCH_CHECK(w13_sf.numel() == w13.size(0) * W13_ROWS * HB && w2_sf.numel() == w2.size(0) * H * IB);
+    TORCH_CHECK(w13.size(0) == w2.size(0) && g1_alpha.numel() == w13.size(0) && g2_alpha.numel() == w13.size(0));
+    TORCH_CHECK(a1_gs.scalar_type() == at::kFloat && a2_gs.scalar_type() == at::kFloat && (a1_gs.numel() == 1 || a1_gs.numel() == w13.size(0)) && (a2_gs.numel() == 1 || a2_gs.numel() == w13.size(0)));
+    TORCH_CHECK(g_part_out.defined() && g_part_out.device() == x.device() && g_maxt_alloc >= T, "nvfp4_moe_prealloc() insufficient or not called");
+    const c10::cuda::CUDAGuard guard(x.device());
+    cudaStream_t s = at::cuda::getCurrentCUDAStream();
+    auto out = at::empty({T, H}, x.options());
+    if (T <= 8) {
+        launch_moe_impl<8>(x, T, topk_ids, topk_w, w13, w13_sf, g1_alpha, a1_gs, w2, w2_sf, g2_alpha, a2_gs, pdl, g_part_out, g_done, out, s);
+    } else {
+        launch_moe_impl<16>(x, T, topk_ids, topk_w, w13, w13_sf, g1_alpha, a1_gs, w2, w2_sf, g2_alpha, a2_gs, pdl, g_part_out, g_done, out, s);
+    }
     return out;
 }

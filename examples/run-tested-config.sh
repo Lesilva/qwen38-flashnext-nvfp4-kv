@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
 # The exact serving configuration this patch set runs in production with
-# (Pennyroyal 3.1.5, 1x RTX PRO 6000 Blackwell 96 GB, 350 W, 89 GiB host RAM).
+# (Pennyroyal 3.1.7, 1x RTX PRO 6000 Blackwell 96 GB, 350 W, 89 GiB host RAM).
 # Adjust MODEL_DIR and anything marked "checkpoint-specific" for your setup.
 set -euo pipefail
-IMAGE="${IMAGE:-qwen38-nvfp4-kv:3.1.5}"      # built from ../Dockerfile
+IMAGE="${IMAGE:-qwen38-nvfp4-kv:3.1.7}"      # built from ../Dockerfile
 MODEL_DIR="${MODEL_DIR:?set MODEL_DIR to the checkpoint directory}"
 PORT="${PORT:-30000}"
 
 docker run -d --name qwen38-nvfp4-kv \
   --gpus device=0 --network host --ipc host --ulimit memlock=-1:-1 \
   --memory 78g --user 0:0 \
+  --health-cmd "/opt/pennyroyal/.venv/bin/python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:${PORT}/health', timeout=3)\"" \
+  --health-interval=30s --health-timeout=5s --health-start-period=900s --health-retries=3 \
   -e SGLANG_QSA_NVFP4_KV=1 \
   -e SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK=true \
   -e SGLANG_MAMBA_CONV_DTYPE=bfloat16 \
@@ -58,8 +60,10 @@ docker run -d --name qwen38-nvfp4-kv \
 #   --speculative-adaptive --speculative-adaptive-config <adaptive-next.json> for code-rewrite-heavy use.
 # - --ple-offload-embedding, --quantization modelopt_fp4, the online MXFP8 flag and the
 #   YaRN override are checkpoint-/goal-specific (we serve 512K via YaRN x2).
-# - Production also enables optional-wide-verify, optional-qsa-mqa-fused, optional-decode-prefill-bv
-#   (QWEN_A_MQA_DEC_GRP=1 QWEN_A_FAST_CHAT=1 QWEN_A_GDN_PREFILL=1 QWEN_B_BLOCK_VERIFY=1 +
-#   --speculative-use-rejection-sampling; see Dockerfile / overlay-mounts.sh) and extras/qfuse
-#   (QFUSE=on QFUSE_KERNELS=moe PYTHONPATH=/opt/qfuse/boot); with 96 GB VRAM + 1.5M KV pool and the
-#   71 GiB checkpoint, startup free VRAM is ~4.0 GiB (min free ~3.0 GiB under load).
+# - Production on Pennyroyal 3.1.7 also enables optional-wide-verify, optional-decode-prefill-bv
+#   (QWEN_P_MQA_FUSED=1 QWEN_A_MQA_DEC_GRP=1 QWEN_A_FAST_CHAT=1 QWEN_A_GDN_PREFILL=1
+#   QWEN_B_BLOCK_VERIFY=1 + --speculative-use-rejection-sampling), optional-fused-draft-prefill-eos
+#   (QWEN_D3_FUSED_DRAFT_SAMPLE=1 QWEN_P1_SPARSE_GQA_OPT=1 QWEN_P2_GDN_6IN1=1
+#   QWEN_S_REASONING_EOS_GUARD=1), and extras/qfuse (QFUSE=on QFUSE_KERNELS=moe QFUSE_MOE_MAX_T=12
+#   PYTHONPATH=/opt/qfuse/boot); with 96 GB VRAM + 1.5M KV pool and the 71 GiB checkpoint,
+#   startup free VRAM is ~3.2 GiB. Note: --health-cmd overrides Pennyroyal 3.1.7's default :8000 probe.

@@ -1,8 +1,8 @@
 # qfuse (out-of-tree fused decode kernels)
 
-Out-of-tree fused decode kernels for Qwen3.8 Flash-Next on Pennyroyal 3.1.5 (RTX PRO 6000, SM120), plus the loader that lets them survive Pennyroyal upgrades without file merges.
+Out-of-tree fused decode kernels for Qwen3.8 Flash-Next on Pennyroyal 3.1.5 / 3.1.7 (RTX PRO 6000, SM120), plus the loader that lets them survive Pennyroyal upgrades without file merges.
 
-**Status: `moe` is in production since 2026-11-29** (`QFUSE_KERNELS=moe`, paired with `optional-wide-verify`, `optional-qsa-mqa-fused`, and `SGLANG_TRITON_PDL=1`, `FLASHINFER_GDN_WY_STRIDED_QKV=1`, `SGLANG_QSA_META_PAGE_PARALLEL=1`). On 2026-11-14 alone (`−4.1%` C1, `1.007` across 32 cases), `moe` was below the 5% whole-benchmark adoption bar. Re-evaluated on 2026-11-25 with a full KLD measurement (`0.0377 -> 0.0361`, paired diff `−0.0017 ± 0.0022`, 95% CI spans 0; all 49 FP4 MoE layers verified: 48 target + 1 MTP draft) and served on 2026-11-29 together with the three zero-cost env flags and `optional-qsa-mqa-fused`: single-stream step time dropped from `9.95 ms` to `9.22 ms` and C1 decode benchmark improved **+11.7%** (32-case geomean **1.036**; see [docs/results.md §11](../../docs/results.md)). `ba` and `gate` stay off by default.
+**Status: `moe` is in production since 2026-11-29 (upgraded to D2 `QFUSE_MOE_MAX_T=12` on Pennyroyal 3.1.7 on 2026-12-01)** (`QFUSE_KERNELS=moe`, `QFUSE_MOE_MAX_T=12`). On 2026-11-14 alone (`−4.1%` C1, `1.007` across 32 cases), `moe` was below the 5% whole-benchmark adoption bar. Re-evaluated on 2026-11-25 with a full KLD measurement (`0.0377 -> 0.0361`, paired diff `−0.0017 ± 0.0022`, 95% CI spans 0; all 49 FP4 MoE layers verified: 48 target + 1 MTP draft) and served on 2026-11-29 together with the three zero-cost env flags and `optional-qsa-mqa-fused`: single-stream step time dropped from `9.95 ms` to `9.22 ms` and C1 decode benchmark improved **+11.7%** (32-case geomean **1.036**; see [docs/results.md §11](../../docs/results.md)). On 2026-12-01, `qf_moe.cu` was templated for `MAXT ∈ {8, 16}` (`QFUSE_MOE_MAX_T`, default `8`): on real 512-expert serving, **`QFUSE_MOE_MAX_T=12`** extends `qf_moe` to C3 (`M=12`, **+5.5% to +10.3%**) while keeping C4 (`M=16`, ~137 unique experts/step) on CUTLASS without regression (`QFUSE_MOE_MAX_T=16` regressed C4 by −9.8% to −14.4%; see [docs/results.md §13](../../docs/results.md)). `ba` and `gate` stay off by default.
 
 ## Measured (2026-11-14, same-window A/B, 350 W cap)
 
@@ -23,7 +23,7 @@ Out-of-tree fused decode kernels for Qwen3.8 Flash-Next on Pennyroyal 3.1.5 (RTX
 
 | Name | Default | What it replaces | Source |
 |---|---|---|---|
-| `moe` | on | FlashInfer CUTLASS W4A4 expert MoE for 1–8 rows | `csrc/qf_moe.cu`, from [SSHdotCodes/qwen-3.8-flash-next-pro6000](https://github.com/SSHdotCodes/qwen-3.8-flash-next-pro6000) @ b19f075 (Apache-2.0), with the persistent scratch moved to an explicit pre-allocation |
+| `moe` | on | FlashInfer CUTLASS W4A4 expert MoE for 1–`QFUSE_MOE_MAX_T` rows (`8` default, `12` recommended on 512 experts, up to `16`) | `csrc/qf_moe.cu`, from [SSHdotCodes/qwen-3.8-flash-next-pro6000](https://github.com/SSHdotCodes/qwen-3.8-flash-next-pro6000) @ b19f075 (Apache-2.0), with explicit scratch pre-allocation and `MAXT ∈ {8, 16}` templating |
 | `ba` | off | BF16 GEMM of `linear_attn.in_proj_ba` | `csrc/qf_gemv.cu` |
 | `gate` | off | BF16 GEMM of the MoE router `mlp.gate` | `csrc/qf_gemv.cu` |
 
@@ -65,7 +65,8 @@ docker run ... \
 |---|---|
 | `QFUSE` | `off` (default), `on`, `selftest` (always return the original result; run the fused path beside it outside graph capture and record the error; use with `--disable-cuda-graph`) |
 | `QFUSE_KERNELS` | comma list of `moe`, `ba`, `gate`; default `moe` |
-| `QFUSE_MOE_SPLIT` | `1` splits prefill-sized MoE calls (>8 rows) into 8-row `qf_moe` slices with a 4-vs-8-row bit-exact self-check; for offline KLD measurement only, never enable in serving |
+| `QFUSE_MOE_MAX_T` | max decode rows handled by `qf_moe` (`8`–`16`, default `8`). Set `12` on 512-expert Qwen3.8 Flash-Next (covers C1–C3 with NEXTN 4-token verify while leaving C4 `M=16` on CUTLASS) |
+| `QFUSE_MOE_SPLIT` | `1` splits prefill-sized MoE calls (`>MAX_T` rows) into `MAX_T`-row `qf_moe` slices with a 4-vs-`MAX_T`-row bit-exact self-check; for offline KLD measurement only, never enable in serving |
 | `QFUSE_OUT` | directory for `qfuse.log` and `state-<pid>.json` (counters, contract results, selftest statistics) |
 | `QFUSE_STRICT` | `1` raises on a contract mismatch instead of disabling the kernel |
 
@@ -73,6 +74,6 @@ docker run ... \
 
 ## Limits
 
-- Built and tested only on Pennyroyal 3.1.5, SM120, with the OrcaRouter NVFP4 checkpoint (hidden 2560, 512 experts, top-10).
+- Built and tested on Pennyroyal 3.1.5 and 3.1.7, SM120, with the OrcaRouter NVFP4 checkpoint (hidden 2560, 512 experts, top-10). `check.py` passes with zero contract changes between 3.1.5 and 3.1.7.
 - `moe` keeps one shared scratch buffer, so it assumes decode batches are launched one at a time, which is how the scheduler runs them.
 - `moe` changes logits at rounding level (relative L2 `0.0045` vs. FlashInfer CUTLASS); 24-doc KLD against an unquantized W4A16/BF16 reference (`0.0377 -> 0.0361`, paired diff `−0.0017 ± 0.0022`) and 24-window paired NLL at 8K/32K/128K showed no significant regression (see [docs/results.md §11](../../docs/results.md)).

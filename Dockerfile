@@ -52,7 +52,17 @@ COPY overlay/pennyroyal-${PENNY}/optional-mamba-pingpong-fix/python/ /opt/pennyr
 # COPY overlay/pennyroyal-3.1.7/optional-fused-draft-prefill-eos/python/ /opt/pennyroyal/python/
 # ENV QWEN_D3_FUSED_DRAFT_SAMPLE=1 QWEN_P1_SPARSE_GQA_OPT=1 QWEN_P2_GDN_6IN1=1 QWEN_S_REASONING_EOS_GUARD=1
 
-# Also production-tested on Pennyroyal 3.1.5 / 3.1.7 (see docs/results.md §11-§13):
+# Optional (3.1.7 only): 2026-12-03 Prefill & Long-Context Bundle (patch 0006):
+# - Prefill hc_mix Fused Norm + FP8-TC (QWEN_PREFILL_HC_FP8=1)
+# - SGLang #50306 zero host-sync GDN prefill + startup 4-variant prewarm (QWEN_GDN_PREWARM=1)
+# - SGLang #43032 packed varlen PLE short conv (QWEN_PREFILL_PLE_PACKED=1)
+# - SGLang #41273 prefill-share scheduling (SGLANG_CHUNKED_PREFILL_RESERVE_TOKENS=1536)
+# - Track P3 (#54463 causal_conv1d 8-tok prefetch ring, QWEN_P3_CONV1D=1) + D4b wide-GEMM SM120 PDL tuning
+# Must be copied AFTER all earlier 3.1.7 overlays. Uncomment for PENNY=3.1.7:
+# COPY overlay/pennyroyal-3.1.7/optional-prefill-longctx-bundle/python/ /opt/pennyroyal/python/
+# ENV QWEN_PREFILL_HC_FP8=1 QWEN_GDN_PREWARM=1 QWEN_PREFILL_PLE_PACKED=1 QWEN_P3_CONV1D=1 SGLANG_CHUNKED_PREFILL_RESERVE_TOKENS=1536
+
+# Also production-tested on Pennyroyal 3.1.5 / 3.1.7 (see docs/results.md §11-§15):
 # ENV SGLANG_TRITON_PDL=1 FLASHINFER_GDN_WY_STRIDED_QKV=1 SGLANG_QSA_META_PAGE_PARALLEL=1
 
 # 2.5.3 only: RecoverSSM none-mode budget fix (3.0+ ships the upstream fix).

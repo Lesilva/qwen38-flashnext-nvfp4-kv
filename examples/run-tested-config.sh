@@ -29,7 +29,7 @@ docker run -d --name qwen38-nvfp4-kv \
   --quantization modelopt_fp4 --dtype bfloat16 \
   --kv-cache-dtype nvfp4 \
   --speculative-draft-kv-cache-dtype fp8_e4m3 \
-  --max-total-tokens 1500000 \
+  --max-total-tokens 1650000 \
   --mem-fraction-static 0.98 \
   --context-length 524288 \
   --json-model-override-args '{"text_config":{"rope_parameters":{"mrope_interleaved":true,"mrope_section":[11,11,10],"rope_type":"yarn","rope_theta":10000000,"partial_rotary_factor":0.25,"factor":2.0,"original_max_position_embeddings":262144}}}' \
@@ -64,8 +64,12 @@ docker run -d --name qwen38-nvfp4-kv \
 #   (QWEN_P_MQA_FUSED=1 QWEN_A_MQA_DEC_GRP=1 QWEN_A_FAST_CHAT=1 QWEN_A_GDN_PREFILL=1
 #   QWEN_B_BLOCK_VERIFY=1 + --speculative-use-rejection-sampling), optional-fused-draft-prefill-eos
 #   (QWEN_D3_FUSED_DRAFT_SAMPLE=1 QWEN_P1_SPARSE_GQA_OPT=1 QWEN_P2_GDN_6IN1=1
-#   QWEN_S_REASONING_EOS_GUARD=1 + SGLang #50622/#53163 & Penny #176), and extras/qfuse
-#   (QFUSE=on QFUSE_KERNELS=moe QFUSE_MOE_MAX_T=8 QFUSE_MOE_TC=1 QFUSE_MOE_TC_MIN_T=9
-#   QFUSE_MOE_TC_MAX_T=64 PYTHONPATH=/opt/qfuse/boot); with 96 GB VRAM + 1.5M KV pool and the
-#   71 GiB checkpoint, startup free VRAM is ~4.1 GiB (4,115 MiB). Note: --health-cmd overrides
-#   Pennyroyal 3.1.7's default :8000 probe.
+#   QWEN_S_REASONING_EOS_GUARD=1 + SGLang #50622/#53163 & Penny #176),
+#   optional-prefill-longctx-bundle (QWEN_PREFILL_HC_FP8=1 QWEN_GDN_PREWARM=1
+#   QWEN_PREFILL_PLE_PACKED=1 QWEN_P3_CONV1D=1 SGLANG_CHUNKED_PREFILL_RESERVE_TOKENS=1536),
+#   and extras/qfuse (QFUSE=on QFUSE_KERNELS=moe QFUSE_MOE_MAX_T=8 QFUSE_MOE_TC=1
+#   QFUSE_MOE_TC_MIN_T=9 QFUSE_MOE_TC_MAX_T=64 PYTHONPATH=/opt/qfuse/boot).
+#   With 96 GB VRAM + --max-total-tokens 1650000 --mem-fraction-static 0.98, SGLang auto-clamps
+#   the pool to 1,577,472 tokens (+77,504 over 1.5M) with 3,451 MiB startup free VRAM and
+#   2,731 MiB minimum free VRAM after 128K mixed-prefill + 386K needle + C1-C16 stress.
+#   Note: --health-cmd overrides Pennyroyal 3.1.7's default :8000 probe.

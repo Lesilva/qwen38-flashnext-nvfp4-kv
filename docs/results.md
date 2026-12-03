@@ -392,3 +392,33 @@ Extended `extras/qfuse` with **`qf_moe_tc.cu`** — a persistent SM120 hardware 
 | 106–111K cold decode | 311.7 tok/s | **348.3 tok/s** | **+11.7%** |
 | 386K needle (`386,100 tok`) | — | **PASS (`35.50 s` = `10,878 tok/s`, dec `328.3 tok/s`)** | exact hit |
 | Startup free VRAM | 3,227 MiB | **4,115 MiB** (`3,357 MiB` after 386K + C16 burst) | **+888 MiB** |
+
+## 15. Prefill & Long-Context Bundle (`hc_mix` FP8-TC, `#50306`, `#43032`, `#41273`, `#54463`, D4b + 1.58M KV Pool, production since 2026-12-03)
+
+Added **`optional-prefill-longctx-bundle`** (`patches/pennyroyal-3.1.7/0006-optional-prefill-longctx-bundle.patch`, 14 files) on top of the 2026-12-02 stack, targeting cold prefill throughput, multi-agent head-of-line blocking, first-concurrent-prefill JIT stalls, mixed-prefill PLE VRAM spikes, and KV capacity.
+
+### Stage 1 offline SM120 verification
+
+- **Prefill `hc_mix` Fused Norm + FP8-TC (`QWEN_PREFILL_HC_FP8=1`):** Fuses RMSNorm + per-row dynamic FP8 quantization ahead of SM120 FP8 Tensor-Core GEMM for `M ≥ 128` (`hc_mix_prefill_sm120.py`). Saves **5.21 ms/chunk** at `M=2048` and **7.47 ms/chunk** at `M=4096` across 48 layers (`cos = 0.999996`, `y_max = 0.0078`).
+- **SGLang `#50306` (`QWEN_GDN_PREWARM=1`):** Removes GPU→CPU host syncs in GDN prefill and prewarms all 4 FlashInfer SM120 GDN prefill variants before CUDA graph capture (`Prewarmed FlashInfer GDN prefill (4 variants, ckpt=64) in 19.0 s`), eliminating the legacy 3.5–4.0 s first-concurrent-prefill JIT freeze.
+- **SGLang `#43032` Packed Varlen PLE Short Conv (`QWEN_PREFILL_PLE_PACKED=1`):** Replaces dense padded `F.conv1d` on Layer-2 PLE with packed Triton varlen kernels (`qwen4_short_conv.py`). **5.67×–15.94× faster**, **100.0% bit-exact (`torch.equal`)**, eliminates >2.2 GiB mixed-prefill padding OOM spikes.
+- **SGLang `#41273` Prefill-Share (`SGLANG_CHUNKED_PREFILL_RESERVE_TOKENS=1536`):** Rebased onto Pennyroyal 3.1.7 `scheduler.py` (preserving Mamba ping-pong fix A) + `schedule_policy.py` (7/7 simulator tests pass).
+- **Track P3 (`#54463`, `QWEN_P3_CONV1D=1`) + Track D4b (`hillclimb_wide_gemm.py`):** 100% bit-exact 8-token prefetch ring in `causal_conv1d_triton.py` (**1.09×–1.33×**, `+0.22 ms/chunk`) + SM120 PDL & L2-cold multi-weight tuned wide-GEMM configs (`+0.14 ms/step` at C5–C8).
+- *(Also audited and honestly retired offline: Track D4a single-stream `in_proj_qkvz+ba` lost to dual-stream `alt_stream` across `M=4..64`; Track D5 4 custom SM120 CUDA `hc_mix2` prototypes ran `0.47×–0.91×` vs Stock Triton PDL; EAGLE Tree `topk>1` is blocked in QSA/GDN backends and SGLang `#50497`.)*
+
+### Stage 2 served A/B on 1× RTX PRO 6000 (350 W, vs 2026-12-02 production)
+
+| Workload | 2026-12-02 Prod | 2026-12-03 Prod (`0006` + 1.58M KV) | Delta |
+|---|---:|---:|---:|
+| **386K cold prefill + needle** | `35.50 s` (`10,878 tok/s`), dec `328.3 tok/s`, HIT | **`31.65 s` (`12,172 tok/s`)**, dec **`372.1 tok/s`**, **HIT** (`385,205 tok`) | **+11.9% prefill (TTFT −3.85 s)** |
+| **126K cold prefill** | ~`11,900 tok/s` | **`9.73 s` (`13,018 tok/s`, chunk peak `13,455 tok/s`)** | **+9.4%** |
+| **Mid-126K 2× short subagent (`#41273` + `#43032`)** | ~`8–50+ s` HoL blocked | **TTFT `0.180 s`, total `0.335 s`** (exact `46` / `134`, `#new-seq: 3` at `#pending-token: 77712`, `2,903 MiB` free) | **>45× lower TTFT, 0 OOM** |
+| **108K cold prefill (`ab_bench_1202`)** | `11,892.7 tok/s` (`9.37 s`) | **`12,677.8 tok/s`** (`8.52 s`) | **+6.6%** |
+| **C4 warm 90K+4K (`ab_bench_1202`)** | TTFT `1.299 s` / dec `113.1 tok/s` | **TTFT `1.225 s` / dec `117.4 tok/s`** | **TTFT −5.7%, dec +3.8%** |
+| **KV pool capacity** | `1,499,968` tokens | **`1,577,472` tokens** (`--max-total-tokens 1650000`, `mem_fraction=0.98`) | **+77,504 (+5.2%)** |
+| `T=0.0` C1 / C3 / C12 / C16 | `314.8` / `608.9` / `1,339.7` / `1,661.8 tok/s` | **`316.4` (+0.5%) / `647.3` (+6.3%) / `1,371.9` (+2.4%) / `1,618.2 tok/s`** | parity / C3+C12 up |
+| `T=0.7, top_p=0.95` C16 | `1,558.2 tok/s` (`2.81 s`) | **`1,554.3 tok/s`** (`2.80 s`) | parity (−0.3%) |
+| Global `accept_length` | `2.831` | **`2.853`** (`accept_rate = 69.6%`) | lossless |
+| Free VRAM (startup / post-stress min) | `4,115 / 3,357 MiB` | **`3,451 / 2,731 MiB`** (with +77.5K KV pool) | **pass (≥ 1,024 MiB)** |
+
+All functional checks (math, Chinese, OpenAI `get_weather` tool call, Anthropic `/v1/messages` `thinking` HTTP 200), `qfuse` 49/49 layer self-checks (`moe.tc_verified=49, moe.verified=49, rejected=0`), and 0 container runtime errors verified.

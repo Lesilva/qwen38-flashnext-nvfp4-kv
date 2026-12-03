@@ -1,0 +1,1311 @@
+diff --git a/python/sglang/kernels/ops/gemm/hillclimb_wide_gemm.py b/python/sglang/kernels/ops/gemm/hillclimb_wide_gemm.py
+index 0397797..4aef9de 100644
+--- a/python/sglang/kernels/ops/gemm/hillclimb_wide_gemm.py
++++ b/python/sglang/kernels/ops/gemm/hillclimb_wide_gemm.py
+@@ -26,6 +26,7 @@ import os
+ import torch
+ import triton
+ import triton.language as tl
++from sglang.kernels.triton_pdl import PDL, pdl_trigger, pdl_wait
+ 
+ MIN_M = 17
+ MAX_M = 64
+@@ -50,6 +51,7 @@ def i_enabled() -> bool:
+ def _w8a16_mtile_kernel(
+     x_ptr, w_ptr, s_ptr, y_ptr, M, N, K, stride_xm, stride_wn, stride_ym,
+     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr, EVEN_K: tl.constexpr,
++    USE_PDL: tl.constexpr = False,
+ ):
+     pid_m = tl.program_id(0)
+     pid_n = tl.program_id(1)
+@@ -61,6 +63,7 @@ def _w8a16_mtile_kernel(
+     rows = tl.minimum(offs_n, N - 1)
+     w_rows = w_ptr + rows.to(tl.int64)[:, None] * stride_wn
+     x_rows = x_ptr + offs_m[:, None] * stride_xm
++    pdl_wait(USE_PDL)
+     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+     for k0 in range(0, K, BLOCK_K):
+         kk = k0 + offs_k
+@@ -76,6 +79,7 @@ def _w8a16_mtile_kernel(
+     out = (acc * scale[None, :]).to(tl.bfloat16)
+     tl.store(y_ptr + offs_m[:, None] * stride_ym + offs_n[None, :], out,
+              mask=m_mask[:, None] & n_mask[None, :])
++    pdl_trigger(USE_PDL)
+ 
+ 
+ def _launch_tile(x, w, s, y, cfg):
+@@ -85,7 +89,8 @@ def _launch_tile(x, w, s, y, cfg):
+     grid = (triton.cdiv(M, bm), triton.cdiv(N, bn))
+     _w8a16_mtile_kernel[grid](
+         x, w, s, y, M, N, K, x.stride(0), w.stride(0), y.stride(0),
+-        BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=bk, EVEN_K=K % bk == 0, num_warps=warps, num_stages=stages,
++        BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=bk, EVEN_K=K % bk == 0,
++        USE_PDL=PDL, launch_pdl=PDL, num_warps=warps, num_stages=stages,
+     )
+ 
+ 
+@@ -155,20 +160,22 @@ TUNED = {
+     # lever I (d_head/lever_i sweep, 98304-row slice, 144 MiB L2 flush): target head and FR-Spec hot head
+     (248320, 2560, 32): ("tile", 16, 64, 256, 4, 3),
+     (248320, 2560, 48): ("tile", 16, 64, 256, 4, 3),
+-    (248320, 2560, 64): ("tile", 64, 128, 128, 8, 3),
++    (248320, 2560, 64): ("tile", 32, 128, 256, 8, 3),
+     (98304, 2560, 32): ("tile", 16, 64, 256, 4, 3),
+     (98304, 2560, 48): ("tile", 16, 64, 256, 4, 3),
+-    (98304, 2560, 64): ("tile", 64, 128, 128, 8, 3),
++    (98304, 2560, 64): ("tile", 32, 128, 256, 8, 3),
+     # lever J (jlin/sweep-<shape>-<32|64>.json, 2026-11-24; 48-row calls use the 64 entry). Same-config
+     # run-to-run spread on the 2560x6144 shape was up to ~25%, so these are "clearly better than ~40 us", not
+     # fine-tuned optima. A ("off",) entry keeps the current CUTLASS W8A8 path for that shape/bucket.
+-    (2560, 6144, 32): ("tile", 16, 32, 256, 4, 3),            # GDN out_proj / attn o_proj   14.3 us
++    (2560, 6144, 32): ("splitk", 32, 256, 2, 4, 3, 32),            # GDN out_proj / attn o_proj   14.3 us
+     (2560, 6144, 64): ("splitk", 32, 256, 2, 4, 3, 64),       # 14.7-20.1 us (tile 19.5-19.9)
+     (16384, 2560, 32): ("tile", 16, 64, 128, 4, 3),           # GDN in_proj_qkvz             29.4 us
+-    (16384, 2560, 64): ("splitk", 128, 128, 1, 8, 3, 64),     # 31.9 us (tile 38.8)
+-    (13312, 2560, 32): ("tile", 16, 64, 128, 4, 3),           # attention qkv                24.6 us
++    (16384, 2560, 48): ("tile", 32, 64, 128, 4, 3),
++    (16384, 2560, 64): ("tile", 32, 64, 128, 4, 3),     # 31.9 us (tile 38.8)
++    (13312, 2560, 32): ("tile", 32, 128, 256, 8, 3),           # attention qkv                24.6 us
+     (13312, 2560, 64): ("tile", 64, 128, 128, 8, 3),          # 33.9 us (splitk 33.3)
+-    (1280, 2560, 32): ("tile", 16, 32, 256, 4, 3),            # shared-expert gate_up         6.1 us
++    (1280, 2560, 32): ("splitk", 16, 128, 4, 4, 3, 32),
++    (1280, 2560, 48): ("splitk", 32, 128, 4, 4, 3, 64),            # shared-expert gate_up         6.1 us
+     (1280, 2560, 64): ("tile", 16, 32, 256, 4, 3),            #                               6.3 us
+     (2560, 640, 32): ("tile", 16, 32, 256, 4, 3),             # shared-expert down            3.4 us
+     (2560, 640, 64): ("tile", 16, 32, 128, 4, 3),             #                               3.8 us
+diff --git a/python/sglang/kernels/ops/mamba/causal_conv1d_triton.py b/python/sglang/kernels/ops/mamba/causal_conv1d_triton.py
+index 4e789ce..76a4f8b 100644
+--- a/python/sglang/kernels/ops/mamba/causal_conv1d_triton.py
++++ b/python/sglang/kernels/ops/mamba/causal_conv1d_triton.py
+@@ -325,64 +325,74 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
+     if KERNEL_WIDTH >= 4:
+         w_ptrs = w_base + (3 * stride_w_width)  # [BLOCK_N] tensor
+         w_col3 = tl.load(w_ptrs, mask_w, other=0.0)
++    if KERNEL_WIDTH >= 5:
++        w_col4 = tl.load(w_base + (4 * stride_w_width), mask_w, other=0.0)
++    # SGLang #54463 (100% bit-exact 8-token prefetch ring)
++    W_FP32: tl.constexpr = w_col0.dtype == tl.float32
++    if W_FP32:
++        col0 = col0.to(tl.float32)
++        if KERNEL_WIDTH >= 3:
++            col1 = col1.to(tl.float32)
++        if KERNEL_WIDTH >= 4:
++            col2 = col2.to(tl.float32)
++        if KERNEL_WIDTH >= 5:
++            col3 = col3.to(tl.float32)
+     mask_x_1d = idx_feats < dim
+-    for idx_token in range(segment_len):
+-        acc = acc_preload
+-
+-        matrix_w = w_col0
+-        matrix_x = col0
+-        for j in tl.static_range(KERNEL_WIDTH):
+-
++    r0 = tl.load(x_base_1d, mask=mask_x_1d, other=0.0)
++    r1 = tl.load(x_base_1d + 1 * stride_x_token, mask=mask_x_1d & (1 < segment_len), other=0.0)
++    r2 = tl.load(x_base_1d + 2 * stride_x_token, mask=mask_x_1d & (2 < segment_len), other=0.0)
++    r3 = tl.load(x_base_1d + 3 * stride_x_token, mask=mask_x_1d & (3 < segment_len), other=0.0)
++    r4 = tl.load(x_base_1d + 4 * stride_x_token, mask=mask_x_1d & (4 < segment_len), other=0.0)
++    r5 = tl.load(x_base_1d + 5 * stride_x_token, mask=mask_x_1d & (5 < segment_len), other=0.0)
++    r6 = tl.load(x_base_1d + 6 * stride_x_token, mask=mask_x_1d & (6 < segment_len), other=0.0)
++    r7 = tl.load(x_base_1d + 7 * stride_x_token, mask=mask_x_1d & (7 < segment_len), other=0.0)
++    for idx_token in tl.static_range(BLOCK_M):
++        if idx_token < segment_len:
++            x_new = r0
++            if W_FP32:
++                x_new = r0.to(tl.float32)
++            r0, r1, r2, r3, r4, r5, r6 = r1, r2, r3, r4, r5, r6, r7
++            if idx_token + 8 < BLOCK_M:
++                r7 = tl.load(
++                    x_base_1d + (idx_token + 8) * stride_x_token,
++                    mask=mask_x_1d & (idx_token + 8 < segment_len),
++                    other=0.0,
++                )
+             if KERNEL_WIDTH == 2:
+-                if j == 1:  # KERNEL_WIDTH-1:
+-                    matrix_w = w_col1
+-                    x_ptrs_1d = x_base_1d + idx_token * stride_x_token  # [BLOCK_N]
+-                    matrix_x = tl.load(x_ptrs_1d, mask=mask_x_1d)
++                acc = acc_preload + col0 * w_col0 + x_new * w_col1
++                col0 = x_new
+             elif KERNEL_WIDTH == 3:
+-                if j == 1:
+-                    matrix_w = w_col1
+-                    matrix_x = col1
+-                elif j == 2:
+-                    matrix_w = w_col2
+-                    x_ptrs_1d = x_base_1d + idx_token * stride_x_token  # [BLOCK_N]
+-                    matrix_x = tl.load(x_ptrs_1d, mask=mask_x_1d)
++                acc = acc_preload + col0 * w_col0 + col1 * w_col1 + x_new * w_col2
++                col0, col1 = col1, x_new
+             elif KERNEL_WIDTH == 4:
+-                if j == 1:
+-                    matrix_w = w_col1
+-                    matrix_x = col1
+-                elif j == 2:
+-                    matrix_w = w_col2
+-                    matrix_x = col2
+-                elif j == 3:
+-                    matrix_w = w_col3
+-                    x_ptrs_1d = x_base_1d + idx_token * stride_x_token  # [BLOCK_N]
+-                    matrix_x = tl.load(x_ptrs_1d, mask=mask_x_1d)
+-
+-            acc += matrix_x * matrix_w  # [BLOCK_N]
+-
+-        if KERNEL_WIDTH == 2:
+-            col0 = matrix_x
+-        elif KERNEL_WIDTH == 3:
+-            col0 = col1
+-            col1 = matrix_x
+-        elif KERNEL_WIDTH == 4:
+-            col0 = col1
+-            col1 = col2
+-            col2 = matrix_x
+-
+-        if SILU_ACTIVATION:
+-            acc = acc / (1 + tl.exp(-acc))
+-        mask_1d = (idx_token < segment_len) & (
+-            idx_feats < dim
+-        )  # token-index  # feature-index
+-        o_ptrs = (
+-            o_ptr
+-            + (sequence_start_index + token_offset + idx_token).to(tl.int64)
+-            * stride_o_token
+-            + (idx_feats * stride_o_dim)
+-        )
+-
+-        tl.store(o_ptrs, acc, mask=mask_1d)
++                acc = (
++                    acc_preload
++                    + col0 * w_col0
++                    + col1 * w_col1
++                    + col2 * w_col2
++                    + x_new * w_col3
++                )
++                col0, col1, col2 = col1, col2, x_new
++            else:
++                acc = (
++                    acc_preload
++                    + col0 * w_col0
++                    + col1 * w_col1
++                    + col2 * w_col2
++                    + col3 * w_col3
++                    + x_new * w_col4
++                )
++                col0, col1, col2, col3 = col1, col2, col3, x_new
++
++            if SILU_ACTIVATION:
++                acc = acc / (1 + tl.exp(-acc))
++            o_ptrs = (
++                o_ptr
++                + (sequence_start_index + token_offset + idx_token).to(tl.int64)
++                * stride_o_token
++                + (idx_feats * stride_o_dim)
++            )
++            tl.store(o_ptrs, acc, mask=mask_x_1d)
+ 
+ 
+ def causal_conv1d_fn(
+@@ -555,9 +565,10 @@ def causal_conv1d_fn(
+         USE_PAD_SLOT=pad_slot_id is not None,
+         NP2_STATELEN=np2_statelen,
+         # launch_cooperative_grid=True
+-        BLOCK_M=8,
++        BLOCK_M=16,
+         BLOCK_N=256,
+         num_stages=2,
++        num_warps=2,
+     )
+     return out
+ 
+diff --git a/python/sglang/kernels/ops/mamba/qwen4_short_conv.py b/python/sglang/kernels/ops/mamba/qwen4_short_conv.py
+new file mode 100644
+index 0000000..b50a281
+--- /dev/null
++++ b/python/sglang/kernels/ops/mamba/qwen4_short_conv.py
+@@ -0,0 +1,209 @@
++"""Packed varlen PLE short convolution (backport of SGLang #43032).
++
++Replaces dense [num_requests, max_query_len, channels] padding in Qwen4ExpPLELayer._short_conv
++for ordinary prefill/mixed batches, avoiding multi-GiB VRAM spikes and speeding up skewed batches
++by 5.7x-15.9x (100% bit-exact).
++"""
++import os
++import torch
++import triton
++import triton.language as tl
++
++_QWEN4_MAX_SHORT_CONV_STATE_LEN = 32
++
++
++def prefill_ple_packed_enabled() -> bool:
++    return os.environ.get("QWEN_PREFILL_PLE_PACKED", "0").lower() in ("1", "true", "yes", "on")
++
++
++@triton.jit
++def _qwen4_varlen_conv_kernel(
++    x_ptr,
++    weight_ptr,
++    state_ptr,
++    state_indices_ptr,
++    query_start_loc_ptr,
++    req_indices_ptr,
++    token_offsets_ptr,
++    output_ptr,
++    num_tokens,
++    CHANNELS: tl.constexpr,
++    KERNEL_SIZE: tl.constexpr,
++    DILATION: tl.constexpr,
++    STATE_LEN: tl.constexpr,
++    BLOCK_CHANNELS: tl.constexpr,
++):
++    token = tl.program_id(0).to(tl.int64)
++    channel = tl.program_id(1) * BLOCK_CHANNELS + tl.arange(0, BLOCK_CHANNELS)
++    mask = (token < num_tokens) & (channel < CHANNELS)
++    req = tl.load(req_indices_ptr + token, mask=token < num_tokens, other=0)
++    token_offset = tl.load(token_offsets_ptr + token, mask=token < num_tokens, other=0)
++    seq_start = tl.load(query_start_loc_ptr + req, mask=token < num_tokens, other=0)
++    state_index = tl.load(state_indices_ptr + req, mask=token < num_tokens, other=0)
++    acc = tl.zeros((BLOCK_CHANNELS,), dtype=tl.float32)
++    for weight_col in tl.static_range(0, KERNEL_SIZE):
++        source_col = token_offset - (KERNEL_SIZE - 1 - weight_col) * DILATION
++        from_tokens = source_col >= 0
++        token_value = tl.load(
++            x_ptr + (seq_start + source_col) * CHANNELS + channel,
++            mask=mask & from_tokens,
++            other=0.0,
++        ).to(tl.float32)
++        state_value = tl.load(
++            state_ptr
++            + state_index * CHANNELS * STATE_LEN
++            + channel * STATE_LEN
++            + STATE_LEN
++            + source_col,
++            mask=mask & ~from_tokens,
++            other=0.0,
++        ).to(x_ptr.dtype.element_ty)
++        state_value = state_value.to(tl.float32)
++        weight = tl.load(
++            weight_ptr + channel * KERNEL_SIZE + weight_col,
++            mask=mask,
++            other=0.0,
++        ).to(tl.float32)
++        acc += tl.where(from_tokens, token_value, state_value) * weight
++    tl.store(output_ptr + token * CHANNELS + channel, acc, mask=mask)
++
++
++@triton.jit
++def _qwen4_varlen_state_writeback_kernel(
++    x_ptr,
++    state_ptr,
++    state_indices_ptr,
++    query_start_loc_ptr,
++    track_indices_ptr,
++    track_offsets_ptr,
++    CHANNELS: tl.constexpr,
++    STATE_LEN: tl.constexpr,
++    HAS_TRACK: tl.constexpr,
++    BLOCK_CHANNELS: tl.constexpr,
++    BLOCK_STATE_LEN: tl.constexpr,
++):
++    req = tl.program_id(0)
++    channel_1d = tl.program_id(1) * BLOCK_CHANNELS + tl.arange(0, BLOCK_CHANNELS)
++    channel = channel_1d[:, None]
++    state_col = tl.arange(0, BLOCK_STATE_LEN)[None, :]
++    channel_mask_1d = channel_1d < CHANNELS
++    channel_mask = channel_mask_1d[:, None]
++    state_mask = channel_mask & (state_col < STATE_LEN)
++    state_index = tl.load(state_indices_ptr + req)
++    seq_start = tl.load(query_start_loc_ptr + req)
++    length = tl.load(query_start_loc_ptr + req + 1) - seq_start
++    state_base = state_index * CHANNELS * STATE_LEN
++
++    old_state = tl.load(
++        state_ptr + state_base + channel * STATE_LEN + state_col,
++        mask=state_mask,
++        other=0.0,
++    ).to(x_ptr.dtype.element_ty)
++    tl.debug_barrier()
++
++    for output_col in tl.static_range(0, STATE_LEN):
++        source_col = length - STATE_LEN + output_col
++        old_col = STATE_LEN + source_col
++        old_value = tl.sum(tl.where(state_col == old_col, old_state, 0.0), axis=1)
++        token_value = tl.load(
++            x_ptr + (seq_start + source_col) * CHANNELS + channel_1d,
++            mask=channel_mask_1d & (source_col >= 0),
++            other=0.0,
++        )
++        value = tl.where(source_col >= 0, token_value, old_value)
++        tl.store(
++            state_ptr + state_base + channel_1d * STATE_LEN + output_col,
++            value,
++            mask=channel_mask_1d & (length > 0) & (state_index != 0),
++        )
++
++    if HAS_TRACK:
++        track_index = tl.load(track_indices_ptr + req)
++        track_offset = tl.load(track_offsets_ptr + req)
++        track_base = track_index * CHANNELS * STATE_LEN
++        for output_col in tl.static_range(0, STATE_LEN):
++            source_col = track_offset - STATE_LEN + output_col
++            old_col = STATE_LEN + source_col
++            old_value = tl.sum(tl.where(state_col == old_col, old_state, 0.0), axis=1)
++            token_value = tl.load(
++                x_ptr + (seq_start + source_col) * CHANNELS + channel_1d,
++                mask=channel_mask_1d & (source_col >= 0),
++                other=0.0,
++            )
++            value = tl.where(source_col >= 0, token_value, old_value)
++            tl.store(
++                state_ptr + track_base + channel_1d * STATE_LEN + output_col,
++                value,
++                mask=channel_mask_1d & (length > 0) & (track_index != 0),
++            )
++
++
++def can_fuse_qwen4_varlen_conv(
++    x, weight, state, state_indices, query_start_loc, req_indices, token_offsets, dilation
++):
++    requests = state_indices.shape[0] if state_indices.ndim == 1 else -1
++    return (
++        prefill_ple_packed_enabled()
++        and x.is_cuda
++        and x.dtype == torch.bfloat16
++        and x.ndim == 2
++        and x.is_contiguous()
++        and weight.device == x.device
++        and weight.dtype == torch.bfloat16
++        and weight.ndim == 3
++        and weight.shape[:2] == (x.shape[1], 1)
++        and weight.is_contiguous()
++        and state.device == x.device
++        and state.dtype in (torch.bfloat16, torch.float32)
++        and state.ndim == 3
++        and state.shape[1] == x.shape[1]
++        and 0 < state.shape[2] <= _QWEN4_MAX_SHORT_CONV_STATE_LEN
++        and state.is_contiguous()
++        and isinstance(dilation, int)
++        and dilation > 0
++        and state.shape[2] == (weight.shape[2] - 1) * dilation
++        and state_indices.device == x.device
++        and state_indices.dtype == torch.int64
++        and state_indices.ndim == 1
++        and state_indices.is_contiguous()
++        and query_start_loc.device == x.device
++        and query_start_loc.dtype == torch.int64
++        and query_start_loc.shape == (requests + 1,)
++        and query_start_loc.is_contiguous()
++        and req_indices.device == x.device
++        and req_indices.dtype == torch.int64
++        and req_indices.shape == (x.shape[0],)
++        and req_indices.is_contiguous()
++        and token_offsets.device == x.device
++        and token_offsets.dtype == torch.int64
++        and token_offsets.shape == (x.shape[0],)
++        and token_offsets.is_contiguous()
++    )
++
++
++def fused_qwen4_varlen_conv(
++    x, weight, state, state_indices, query_start_loc, req_indices, token_offsets, dilation,
++    *, track_indices=None, track_offsets=None,
++):
++    has_track = track_indices is not None and track_offsets is not None
++    output = torch.empty_like(x)
++    block_channels = 128
++    if x.shape[0]:
++        _qwen4_varlen_conv_kernel[(x.shape[0], triton.cdiv(x.shape[1], block_channels))](
++            x, weight, state, state_indices, query_start_loc, req_indices, token_offsets, output,
++            x.shape[0],
++            CHANNELS=x.shape[1], KERNEL_SIZE=weight.shape[2], DILATION=dilation,
++            STATE_LEN=state.shape[2], BLOCK_CHANNELS=block_channels,
++        )
++    requests = state_indices.shape[0]
++    if requests:
++        writeback_channels = 64
++        _qwen4_varlen_state_writeback_kernel[(requests, triton.cdiv(x.shape[1], writeback_channels))](
++            x, state, state_indices, query_start_loc,
++            track_indices if has_track else state_indices,
++            track_offsets if has_track else state_indices,
++            CHANNELS=x.shape[1], STATE_LEN=state.shape[2], HAS_TRACK=has_track,
++            BLOCK_CHANNELS=writeback_channels,
++            BLOCK_STATE_LEN=triton.next_power_of_2(state.shape[2]),
++        )
++    return output
+diff --git a/python/sglang/srt/layers/attention/hybrid_linear_attn_backend.py b/python/sglang/srt/layers/attention/hybrid_linear_attn_backend.py
+index 099cfbf..6813495 100644
+--- a/python/sglang/srt/layers/attention/hybrid_linear_attn_backend.py
++++ b/python/sglang/srt/layers/attention/hybrid_linear_attn_backend.py
+@@ -329,7 +329,7 @@ class MambaAttnBackendBase(AttentionBackend):
+             dtype=start_indices.dtype,
+         )
+ 
+-        return indices.clamp(0, query_start_loc[-1] - 1)
++        return torch.minimum(indices.clamp(min=0), query_start_loc[-1] - 1)
+ 
+     def _init_track_ssm_indices(
+         self, mamba_cache_indices: torch.Tensor, forward_batch: ForwardBatch
+diff --git a/python/sglang/srt/layers/attention/linear/gdn_backend.py b/python/sglang/srt/layers/attention/linear/gdn_backend.py
+index ef00da4..94f9074 100644
+--- a/python/sglang/srt/layers/attention/linear/gdn_backend.py
++++ b/python/sglang/srt/layers/attention/linear/gdn_backend.py
+@@ -1176,3 +1176,53 @@ class GDNAttnBackend(MambaAttnBackendBase):
+         )
+         # Match the recurrent target_verify output shape (== value.shape).
+         return out.reshape(value.shape)
++
++
++# Local patch (2026-12-03, SGLang #50306): startup 4-variant FlashInfer GDN prefill prewarm
++def prewarm_gdn_prefill_kernels(*, attn_backend, model, model_runner) -> None:
++    import logging
++    import os
++    import time
++    from sglang.srt.layers.attention.hybrid_linear_attn_backend import HybridLinearAttnBackend
++    from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import FlashInferGDNKernel
++    from sglang.srt.runtime_context import mamba_cache_chunk_size
++    _logger = logging.getLogger(__name__)
++
++    if os.environ.get("QWEN_GDN_PREWARM", "0").lower() not in ("1", "true", "yes", "on"):
++        return
++    if not isinstance(attn_backend, HybridLinearAttnBackend):
++        return
++    lin = getattr(attn_backend, "linear_attn_backend", None)
++    if not isinstance(lin, GDNAttnBackend):
++        return
++    kernel = getattr(lin.kernel_dispatcher, "extend_kernel", None)
++    if not isinstance(kernel, FlashInferGDNKernel):
++        return
++    geometries = {
++        (layer.num_q_heads, layer.num_v_heads, layer.head_k_dim, layer.head_v_dim)
++        for layer in model.modules()
++        if isinstance(layer, RadixLinearAttention)
++    }
++    if not geometries:
++        return
++    pool = model_runner.req_to_token_pool
++    ckpt_n = (
++        mamba_cache_chunk_size()
++        if getattr(pool, "enable_mamba_extra_buffer", False)
++        else 0
++    )
++    pool_state_dtype = pool.mamba_pool.mamba_cache.temporal.dtype
++    tic = time.perf_counter()
++    runs = sum(
++        kernel.prewarm_extend(
++            num_qk_heads=nq, num_v_heads=nv, head_k_dim=dk, head_v_dim=dv,
++            io_dtype=model_runner.dtype, pool_state_dtype=pool_state_dtype,
++            checkpoint_every_n_tokens=ckpt_n, device=torch.device(lin.device),
++        )
++        for nq, nv, dk, dv in geometries
++    )
++    if runs:
++        _logger.info(
++            "Prewarmed FlashInfer GDN prefill (%d variants, ckpt=%d) in %.1f s.",
++            runs, ckpt_n, time.perf_counter() - tic,
++        )
+diff --git a/python/sglang/srt/layers/attention/linear/kernels/gdn_flashinfer.py b/python/sglang/srt/layers/attention/linear/kernels/gdn_flashinfer.py
+index adcc344..d8ebeb7 100644
+--- a/python/sglang/srt/layers/attention/linear/kernels/gdn_flashinfer.py
++++ b/python/sglang/srt/layers/attention/linear/kernels/gdn_flashinfer.py
+@@ -69,11 +69,28 @@ def maybe_build_flashinfer_checkpoint_plan(
+         return
+ 
+     checkpoint_every_n_tokens = mamba_cache_chunk_size()
+-    extend_seq_lens = forward_batch.extend_seq_lens.to(device="cpu", dtype=torch.int64)
+-    track_mask = forward_batch.mamba_track_mask.to(device="cpu", dtype=torch.bool)
+-    relative_track_lens = forward_batch.mamba_track_seqlens.to(
+-        device="cpu", dtype=torch.int64
+-    ) - forward_batch.extend_prefix_lens.to(device="cpu", dtype=torch.int64)
++    # Local patch (2026-12-03, SGLang #50306): build checkpoint plan from CPU lists
++    # when available, eliminating 4 GPU->CPU hard syncs per prefill chunk.
++    if (
++        forward_batch.extend_seq_lens_cpu is not None
++        and forward_batch.extend_prefix_lens_cpu is not None
++        and getattr(forward_batch, "mamba_track_mask_cpu", None) is not None
++        and getattr(forward_batch, "mamba_track_seqlens_cpu", None) is not None
++        and len(forward_batch.extend_seq_lens_cpu) == len(forward_batch.mamba_track_mask_cpu)
++        and len(forward_batch.extend_seq_lens_cpu) == len(forward_batch.mamba_track_seqlens_cpu)
++        and len(forward_batch.extend_seq_lens_cpu) == len(forward_batch.extend_prefix_lens_cpu)
++    ):
++        extend_seq_lens = torch.tensor(forward_batch.extend_seq_lens_cpu, dtype=torch.int64)
++        track_mask = torch.tensor(forward_batch.mamba_track_mask_cpu, dtype=torch.bool)
++        relative_track_lens = torch.tensor(
++            forward_batch.mamba_track_seqlens_cpu, dtype=torch.int64
++        ) - torch.tensor(forward_batch.extend_prefix_lens_cpu, dtype=torch.int64)
++    else:
++        extend_seq_lens = forward_batch.extend_seq_lens.to(device="cpu", dtype=torch.int64)
++        track_mask = forward_batch.mamba_track_mask.to(device="cpu", dtype=torch.bool)
++        relative_track_lens = forward_batch.mamba_track_seqlens.to(
++            device="cpu", dtype=torch.int64
++        ) - forward_batch.extend_prefix_lens.to(device="cpu", dtype=torch.int64)
+ 
+     # Local patch (2026-11-30, A4c / SGLang #53103): coarsen checkpoint interval via GCD
+     # when all tracked relative positions are exact multiples of the base interval,
+@@ -423,6 +440,67 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
+         h = state_checkpoints.unsqueeze(0) if state_checkpoints is not None else None
+         return core_attn_out, None, h
+ 
++    def prewarm_extend(
++        self,
++        *,
++        num_qk_heads: int,
++        num_v_heads: int,
++        head_k_dim: int,
++        head_v_dim: int,
++        io_dtype: torch.dtype,
++        pool_state_dtype: torch.dtype,
++        checkpoint_every_n_tokens: int,
++        device: torch.device,
++    ) -> int:
++        """Local patch (2026-12-03, SGLang #50306): pre-compile all 4 SM120 FlashInfer
++        GDN prefill CuTe variants (CP/Native x no_ckpt/ckpt) before serving so the first
++        concurrent or long prefill never incurs a 3-5s JIT freeze."""
++        if self._prefill_fn is None or torch.cuda.is_current_stream_capturing():
++            return 0
++        seq_len = max(checkpoint_every_n_tokens, 64)
++        state_dtype = (
++            torch.float32
++            if (not self.use_state_pool or self._prefill_needs_fp32_state)
++            else pool_state_dtype
++        )
++        ckpts_to_warm = [0] + ([checkpoint_every_n_tokens] if checkpoint_every_n_tokens > 0 else [])
++        num_runs = 0
++        for num_seqs in (1, 2):
++            total = num_seqs * seq_len
++            q = torch.zeros((total, num_qk_heads, head_k_dim), dtype=io_dtype, device=device)
++            k = torch.zeros_like(q)
++            v = torch.zeros((total, num_v_heads, head_v_dim), dtype=io_dtype, device=device)
++            alpha = torch.ones((total, num_v_heads), dtype=torch.float32, device=device)
++            beta = torch.zeros_like(alpha)
++            init_s = torch.zeros(
++                (num_seqs, num_v_heads, head_v_dim, head_k_dim),
++                dtype=state_dtype, device=device,
++            )
++            cu = torch.arange(0, total + 1, seq_len, dtype=torch.int64, device=device)
++            for ckpt_n in ckpts_to_warm:
++                if ckpt_n > 0:
++                    per_seq = seq_len // ckpt_n
++                    ckpts = init_s.new_empty((num_seqs * per_seq, *init_s.shape[1:]))
++                    ckpt_cu = torch.arange(
++                        0, num_seqs * per_seq + 1, per_seq, dtype=torch.int64, device=device
++                    )
++                else:
++                    ckpts = None
++                    ckpt_cu = None
++                try:
++                    self._prefill_fn(
++                        q=q, k=k, v=v, g=alpha, beta=beta, scale=None,
++                        initial_state=init_s, output_final_state=True, cu_seqlens=cu,
++                        use_qk_l2norm_in_kernel=False, output_state=torch.empty_like(init_s),
++                        state_checkpoints=ckpts, checkpoint_cu_starts=ckpt_cu,
++                        checkpoint_every_n_tokens=ckpt_n,
++                    )
++                    num_runs += 1
++                except Exception as e:
++                    logger.warning("GDN prewarm skipped (seq=%d, ckpt=%d): %s", num_seqs, ckpt_n, e)
++        torch.cuda.current_stream(device).synchronize()
++        return num_runs
++
+     # ---- target_verify (MTP) ----
+ 
+     def target_verify(
+diff --git a/python/sglang/srt/layers/hc_mix_prefill_sm120.py b/python/sglang/srt/layers/hc_mix_prefill_sm120.py
+new file mode 100644
+index 0000000..42a63c7
+--- /dev/null
++++ b/python/sglang/srt/layers/hc_mix_prefill_sm120.py
+@@ -0,0 +1,238 @@
++"""SM120 Prefill Fused HyperConnection Mix (GroupedGemmaRMSNorm + FP8-TC Down/Up + Gate-Mean).
++
++Env gate: QWEN_PREFILL_HC_FP8=1 (default off).
++Targets prefill M >= 256 (decode M <= 64 continues using exact W8A16 hc_mix2_triton / hillclimb_hc_wide).
++Eliminates:
++  1. Per-layer BF16 dequantization of w_down & w_up (1.26 GB/chunk across 96 calls)
++  2. HBM materialization of [M, 10240] BF16 up-projection output (4.02 GB/chunk at M=2048)
++  3. Standalone FP8 activation quantization pass (fused into per-branch GemmaRMSNorm)
++
++Measured on RTX PRO 6000 (SM120, 350W, 192 MB L2-cold flush, PDL=True):
++  M=256:  70.7 ->  52.2 us (1.35x, +1.77 ms/96L)
++  M=512:  89.1 ->  65.5 us (1.36x, +2.26 ms/96L)
++  M=1024: 124.9 -> 94.2 us (1.33x, +2.95 ms/96L)
++  M=2048: 205.8 -> 151.6 us (1.36x, +5.21 ms/96L)
++  M=4096: 404.5 -> 326.7 us (1.24x, +7.47 ms/96L)
++Exactness vs Pennyroyal 3.1.7 live path: cos=0.999996, max_abs=0.0078 (1 BF16 ulp), rel_L2=2.76e-3.
++"""
++from __future__ import annotations
++
++import os
++import torch
++import triton
++import triton.language as tl
++
++from sglang.kernels.triton_pdl import PDL, pdl_trigger, pdl_wait
++
++_MIN_PREFILL_M = 256
++
++
++def prefill_hc_fp8_enabled() -> bool:
++    return os.environ.get("QWEN_PREFILL_HC_FP8", "0").lower() in ("1", "true", "yes", "on")
++
++
++@triton.jit
++def _fused_gemma_rmsnorm_fp8_kernel(
++    x_ptr, w_ptr, out_bf16_ptr, out_fp8_ptr, scale_ptr,
++    M, K, HS, eps,
++    stride_xm, stride_bm, stride_fm,
++    HC: tl.constexpr,
++    BLOCK_HS: tl.constexpr,
++    USE_PDL: tl.constexpr,
++):
++    m = tl.program_id(0)
++    if m >= M:
++        return
++    offs = tl.arange(0, BLOCK_HS)
++    mask = offs < HS
++    x_base = x_ptr + m.to(tl.int64) * stride_xm
++    b_base = out_bf16_ptr + m.to(tl.int64) * stride_bm
++    f_base = out_fp8_ptr + m.to(tl.int64) * stride_fm
++
++    pdl_wait(USE_PDL)
++    row_amax = 0.0
++    for c in tl.static_range(HC):
++        c_off = c * HS + offs
++        xv = tl.load(x_base + c_off, mask=mask, other=0.0).to(tl.float32)
++        wv = tl.load(w_ptr + c_off, mask=mask, other=0.0).to(tl.float32)
++        var = tl.sum(xv * xv, axis=0) / HS
++        rstd = tl.rsqrt(var + eps)
++        yv = (xv * rstd * (1.0 + wv)).to(tl.bfloat16)
++        tl.store(b_base + c_off, yv, mask=mask)
++        row_amax = tl.maximum(row_amax, tl.max(tl.abs(yv.to(tl.float32)), axis=0))
++
++    scale = tl.maximum(row_amax / 448.0, 1e-12)
++    inv_scale = 1.0 / scale
++    tl.store(scale_ptr + m, scale)
++
++    for c in tl.static_range(HC):
++        c_off = c * HS + offs
++        yv = tl.load(b_base + c_off, mask=mask, other=0.0).to(tl.float32)
++        qv = tl.clamp(yv * inv_scale, -448.0, 448.0).to(tl.float8e4nv)
++        tl.store(f_base + c_off, qv, mask=mask)
++    pdl_trigger(USE_PDL)
++
++
++@triton.jit
++def _hc_down_fp8tc_kernel(
++    xq_ptr, xs_ptr, w_ptr, ws_ptr, t_ptr,
++    M, K, R, stride_xm, stride_wn, stride_tm, inv_hc,
++    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr, USE_PDL: tl.constexpr,
++):
++    pid_m = tl.program_id(0)
++    pid_n = tl.program_id(1)
++    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
++    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
++    offs_k = tl.arange(0, BLOCK_K)
++    m_mask = offs_m < M
++    n_mask = offs_n < R
++    x_rows = xq_ptr + offs_m.to(tl.int64)[:, None] * stride_xm
++    w_rows = w_ptr + offs_n.to(tl.int64)[:, None] * stride_wn
++    pdl_wait(USE_PDL)
++    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
++    for k0 in range(0, K, BLOCK_K):
++        kk = k0 + offs_k
++        x = tl.load(x_rows + kk[None, :], mask=m_mask[:, None], other=0.0)
++        w = tl.load(w_rows + kk[None, :], mask=n_mask[:, None], other=0.0)
++        acc = tl.dot(x, tl.trans(w), acc)
++    x_sc = tl.load(xs_ptr + offs_m, mask=m_mask, other=0.0)
++    w_sc = tl.load(ws_ptr + offs_n, mask=n_mask, other=0.0)
++    a = acc * (x_sc[:, None] * w_sc[None, :] * inv_hc)
++    t = (a * tl.sigmoid(a)).to(tl.bfloat16)
++    tl.store(t_ptr + offs_m.to(tl.int64)[:, None] * stride_tm + offs_n[None, :], t,
++             mask=m_mask[:, None] & n_mask[None, :])
++    pdl_trigger(USE_PDL)
++
++
++@triton.jit
++def _quant_t_fp8_kernel(t_ptr, tq_ptr, ts_ptr, M, R, stride_tm, BLOCK_R: tl.constexpr, USE_PDL: tl.constexpr):
++    m = tl.program_id(0)
++    if m >= M:
++        return
++    offs = tl.arange(0, BLOCK_R)
++    mask = offs < R
++    pdl_wait(USE_PDL)
++    v = tl.load(t_ptr + m.to(tl.int64) * stride_tm + offs, mask=mask, other=0.0).to(tl.float32)
++    amax = tl.max(tl.abs(v), axis=0)
++    scale = tl.maximum(amax / 448.0, 1e-12)
++    tl.store(ts_ptr + m, scale)
++    q = tl.clamp(v * (1.0 / scale), -448.0, 448.0).to(tl.float8e4nv)
++    tl.store(tq_ptr + m.to(tl.int64) * stride_tm + offs, q, mask=mask)
++    pdl_trigger(USE_PDL)
++
++
++@triton.jit
++def _hc_up_fp8tc_4x_kernel(
++    tq_ptr, ts_ptr, w_up_ptr, s_up_ptr, normed_ptr, out_ptr,
++    M, K, HS, R, stride_tm, stride_wn, stride_nm, stride_om, inv_hc,
++    HC: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_J: tl.constexpr, BLOCK_R: tl.constexpr, USE_PDL: tl.constexpr,
++):
++    pid_m = tl.program_id(0)
++    pid_j = tl.program_id(1)
++    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
++    offs_j = pid_j * BLOCK_J + tl.arange(0, BLOCK_J)
++    offs_c = tl.arange(0, HC)
++    offs_r = tl.arange(0, BLOCK_R)
++    m_mask = offs_m < M
++    j_mask = offs_j < HS
++    cj = tl.reshape(offs_c[:, None] * HS + offs_j[None, :], (HC * BLOCK_J,))
++    cj_mask = tl.reshape(tl.broadcast_to(j_mask[None, :], (HC, BLOCK_J)), (HC * BLOCK_J,))
++    t_rows = tq_ptr + offs_m.to(tl.int64)[:, None] * stride_tm
++    w_rows = w_up_ptr + cj.to(tl.int64)[:, None] * stride_wn
++    pdl_wait(USE_PDL)
++    acc = tl.zeros((BLOCK_M, HC * BLOCK_J), dtype=tl.float32)
++    for r0 in range(0, R, BLOCK_R):
++        rr = r0 + offs_r
++        t = tl.load(t_rows + rr[None, :], mask=m_mask[:, None], other=0.0)
++        w = tl.load(w_rows + rr[None, :], mask=cj_mask[:, None], other=0.0)
++        acc = tl.dot(t, tl.trans(w), acc)
++    t_sc = tl.load(ts_ptr + offs_m, mask=m_mask, other=0.0)
++    w_sc = tl.load(s_up_ptr + cj, mask=cj_mask, other=0.0)
++    gate = tl.sigmoid(tl.reshape(acc * (t_sc[:, None] * w_sc[None, :]), (BLOCK_M, HC, BLOCK_J)))
++    xg = tl.load(
++        normed_ptr + offs_m.to(tl.int64)[:, None, None] * stride_nm + offs_c[None, :, None] * HS + offs_j[None, None, :],
++        mask=m_mask[:, None, None] & j_mask[None, None, :], other=0.0,
++    ).to(tl.float32)
++    out = (tl.sum(gate * xg, axis=1) * inv_hc).to(tl.bfloat16)
++    tl.store(out_ptr + offs_m.to(tl.int64)[:, None] * stride_om + offs_j[None, :], out,
++             mask=m_mask[:, None] & j_mask[None, :])
++    pdl_trigger(USE_PDL)
++
++
++def hc_norm_mix_prefill_supported(
++    hyper_input: torch.Tensor,
++    norm_w: torch.Tensor,
++    w_down: torch.Tensor,
++    w_up: torch.Tensor,
++    hc: int,
++    hs: int,
++) -> bool:
++    if not prefill_hc_fp8_enabled():
++        return False
++    return (
++        hyper_input.is_cuda
++        and hyper_input.dim() == 2
++        and hyper_input.dtype == torch.bfloat16
++        and hyper_input.shape[0] >= _MIN_PREFILL_M
++        and hyper_input.is_contiguous()
++        and hc == 4
++        and hs == 2560
++        and hyper_input.shape[1] == hc * hs
++        and norm_w.is_cuda
++        and norm_w.dtype == torch.bfloat16
++        and norm_w.numel() == hc * hs
++        and norm_w.is_contiguous()
++        and w_down.dtype == torch.float8_e4m3fn
++        and w_up.dtype == torch.float8_e4m3fn
++        and w_down.shape == (320, hc * hs)
++        and w_up.shape == (hc * hs, 320)
++        and w_down.is_contiguous()
++        and w_up.is_contiguous()
++    )
++
++
++def hc_norm_mix_prefill(
++    hyper_input: torch.Tensor,
++    norm_w: torch.Tensor,
++    eps: float,
++    w_down: torch.Tensor,
++    s_down: torch.Tensor,
++    w_up: torch.Tensor,
++    s_up: torch.Tensor,
++    hc: int = 4,
++    hs: int = 2560,
++) -> tuple[torch.Tensor, torch.Tensor]:
++    M, K = hyper_input.shape
++    R = w_down.shape[0]
++    dev = hyper_input.device
++    inv_hc = 1.0 / hc
++
++    normed = torch.empty_like(hyper_input)
++    xq = torch.empty((M, K), dtype=torch.float8_e4m3fn, device=dev)
++    xs = torch.empty((M,), dtype=torch.float32, device=dev)
++    t_bf = torch.empty((M, R), dtype=torch.bfloat16, device=dev)
++    tq = torch.empty((M, R), dtype=torch.float8_e4m3fn, device=dev)
++    ts = torch.empty((M,), dtype=torch.float32, device=dev)
++    out = torch.empty((M, hs), dtype=torch.bfloat16, device=dev)
++
++    _fused_gemma_rmsnorm_fp8_kernel[(M,)](
++        hyper_input, norm_w, normed, xq, xs, M, K, hs, eps,
++        hyper_input.stride(0), normed.stride(0), xq.stride(0),
++        HC=hc, BLOCK_HS=4096, USE_PDL=PDL, launch_pdl=PDL, num_warps=8,
++    )
++    bm_d, bk_d = (128, 128) if M >= 4096 else (64, 256)
++    bm_u = 128 if M >= 4096 else 64
++    _hc_down_fp8tc_kernel[(triton.cdiv(M, bm_d), triton.cdiv(R, 64))](
++        xq, xs, w_down, s_down, t_bf, M, K, R,
++        xq.stride(0), w_down.stride(0), t_bf.stride(0), inv_hc,
++        BLOCK_M=bm_d, BLOCK_N=64, BLOCK_K=bk_d, USE_PDL=PDL, launch_pdl=PDL, num_warps=4, num_stages=3,
++    )
++    _quant_t_fp8_kernel[(M,)](
++        t_bf, tq, ts, M, R, t_bf.stride(0), BLOCK_R=512, USE_PDL=PDL, launch_pdl=PDL, num_warps=4,
++    )
++    _hc_up_fp8tc_4x_kernel[(triton.cdiv(M, bm_u), triton.cdiv(hs, 32))](
++        tq, ts, w_up, s_up, normed, out, M, K, hs, R,
++        tq.stride(0), w_up.stride(0), normed.stride(0), out.stride(0), inv_hc,
++        HC=hc, BLOCK_M=bm_u, BLOCK_J=32, BLOCK_R=64, USE_PDL=PDL, launch_pdl=PDL, num_warps=4, num_stages=3,
++    )
++    return out, normed
+diff --git a/python/sglang/srt/layers/hyperconnection.py b/python/sglang/srt/layers/hyperconnection.py
+index 471bc37..6368e30 100644
+--- a/python/sglang/srt/layers/hyperconnection.py
++++ b/python/sglang/srt/layers/hyperconnection.py
+@@ -278,6 +278,43 @@ class GatedResidual(HyperConnectionBase):
+                 hyper_input_normed,
+             )
+ 
++        # Local patch (2026-12-03, QWEN_PREFILL_HC_FP8=1): fused per-branch GemmaRMSNorm +
++        # FP8-TC prefill HC mix (M >= 256), eliminating HBM dequant and [M, 10240] materialization.
++        if (
++            self.config.hc_per_branch_norm
++            and not torch.cuda.is_current_stream_capturing()
++        ):
++            from sglang.srt.layers.hc_mix_prefill_sm120 import (
++                hc_norm_mix_prefill,
++                hc_norm_mix_prefill_supported,
++            )
++            from sglang.srt.layers.hc_mix2_triton import _rowwise_fp8_pair
++            from sglang.srt.layers.hc_mix_triton import _deterministic_inference
++
++            if not _deterministic_inference() and hc_norm_mix_prefill_supported(
++                hyper_input, norm_w, w_down, w_up, self.hc_count, self.hidden_size
++            ):
++                pair = _rowwise_fp8_pair(
++                    w_down, w_up, self.hc_count * self.hidden_size, w_down.shape[0]
++                )
++                if pair is not None:
++                    s_down, s_up = pair
++                    mixed_input, hyper_input_normed = hc_norm_mix_prefill(
++                        hyper_input,
++                        norm_w,
++                        self.hc_norm.variance_epsilon,
++                        w_down,
++                        s_down,
++                        w_up,
++                        s_up,
++                        self.hc_count,
++                        self.hidden_size,
++                    )
++                    return mixed_input.to(self.params_dtype), (
++                        hyper_input,
++                        hyper_input_normed,
++                    )
++
+         if self.config.hc_per_branch_norm:
+             hyper_input_normed = self.hc_norm(hyper_input)
+         else:
+diff --git a/python/sglang/srt/managers/schedule_batch.py b/python/sglang/srt/managers/schedule_batch.py
+index 534d818..bb1a528 100644
+--- a/python/sglang/srt/managers/schedule_batch.py
++++ b/python/sglang/srt/managers/schedule_batch.py
+@@ -2260,6 +2260,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
+     mamba_track_mask: torch.Tensor = None  # shape: [b], bool
+     mamba_track_seqlens: torch.Tensor = None  # shape: [b], int64
+     mamba_track_mask_cpu: Optional[List[bool]] = None  # shape: [b]
++    mamba_track_seqlens_cpu: Optional[List[int]] = None  # shape: [b]
+     mamba_track_mask_next_cpu: Optional[List[bool]] = None  # shape: [b]
+     mamba_decode_batch_idx_cpu: Optional[List[int]] = None  # shape: [b]
+     # Lazy + spec: this iteration's per-req scatter positions
+@@ -2777,6 +2778,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
+                 dtype=torch.int64,
+                 device=self.device,
+             )
++            self.mamba_track_mask_cpu = mamba_track_mask_cpu
++            self.mamba_track_seqlens_cpu = mamba_track_seqlens_cpu
+ 
+         # Collect mamba init info for deferred ops on forward stream
+         if any(req.mamba_pool_idx is not None for req in reqs):
+diff --git a/python/sglang/srt/managers/schedule_policy.py b/python/sglang/srt/managers/schedule_policy.py
+index a643ad9..99242cf 100644
+--- a/python/sglang/srt/managers/schedule_policy.py
++++ b/python/sglang/srt/managers/schedule_policy.py
+@@ -506,6 +506,10 @@ class AddReqResult(Enum):
+     CONTINUE = auto()  # Continue to add requests
+     NO_TOKEN = auto()  # No token left
+     OTHER = auto()  # Other reasons to stop adding requests
++    # Local (prefill-share): refuse THIS request for this pass but keep scanning
++    # the queue. Only returned while an in-flight chunked request was capped by
++    # the prefill-share reserve (SGLANG_CHUNKED_PREFILL_RESERVE_TOKENS > 0).
++    SKIP = auto()
+ 
+ 
+ class PrefillAdder:
+@@ -550,6 +554,13 @@ class PrefillAdder:
+         self.can_run_list = []
+         self.preempt_list = []
+         self.new_chunked_req = None
++        # Local (prefill-share): set by add_chunked_req when it capped the
++        # in-flight chunked request to leave budget for waiting requests.
++        self.chunked_share_capped = False
++        self.chunked_share_align = 1
++        # KV the capped chunked request still needs after this pass; a waiting
++        # request is only admitted next to it if that remainder still fits.
++        self.chunked_share_guard_tokens = 0
+         self.log_hit_tokens = 0
+         self.reprocessed_log_hit_tokens = 0
+         self.log_device_hit_tokens = 0
+@@ -1024,7 +1035,12 @@ class PrefillAdder:
+             else AddReqResult.CONTINUE
+         )
+ 
+-    def add_chunked_req(self, req: Req):
++    def add_chunked_req(
++        self,
++        req: Req,
++        share_cap: Optional[int] = None,
++        share_align: int = 1,
++    ):
+         if self.dllm_config is not None:
+             _rem_tokens = self._get_dllm_remain_tokens()
+         else:
+@@ -1056,6 +1072,30 @@ class PrefillAdder:
+         cand_extend_input_len = len(req.full_untruncated_fill_ids) - len(
+             req.prefix_indices
+         )
++        # Local (prefill-share): cap chunked request to leave budget for waiters
++        # that fit whole; unused budget is returned by top_up_chunked_req().
++        self.chunked_share_capped = False
++        if (
++            share_cap is not None
++            and self.dllm_config is None
++            and not self.is_hybrid_swa
++            and cand_extend_input_len > _rem_tokens
++        ):
++            start = len(req.prefix_indices)
++            capped_end = (
++                (start + min(share_cap, _rem_tokens)) // share_align * share_align
++            )
++            if start < capped_end < start + _rem_tokens:
++                _rem_tokens = capped_end - start
++                self.chunked_share_capped = True
++                self.chunked_share_align = share_align
++                self.chunked_share_guard_tokens = (
++                    cand_extend_input_len
++                    - _rem_tokens
++                    + min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS)
++                    + self.page_size
++                )
++
+         truncated = cand_extend_input_len > _rem_tokens
+         new_len = min(cand_extend_input_len, _rem_tokens)
+         if truncated:
+@@ -1084,6 +1124,44 @@ class PrefillAdder:
+         # Return if chunked prefill not finished
+         return req if truncated else None
+ 
++    def top_up_chunked_req(self, req: Req) -> Optional[Req]:
++        """Local (prefill-share): return unused chunk budget to capped chunked req."""
++        if not self.chunked_share_capped:
++            return req
++        self.chunked_share_capped = False
++        self.chunked_share_guard_tokens = 0
++        start = len(req.prefix_indices)
++        cur_end = req.extend_range.end
++        full_end = len(req.full_untruncated_fill_ids)
++        extra = min(self.rem_chunk_tokens, int(self.rem_total_tokens) - self.page_size)
++        if extra <= 0:
++            return req
++        new_end = min(full_end, cur_end + extra)
++        if new_end < full_end:
++            new_end = new_end // self.chunked_share_align * self.chunked_share_align
++        if new_end <= cur_end:
++            return req
++        finished = new_end == full_end
++        req.set_extend_range(start, new_end)
++        self._update_prefill_budget(
++            0,
++            new_end - cur_end,
++            (
++                min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS)
++                if finished
++                else 0
++            ),
++            req.retracted_stain,
++        )
++        return None if finished else req
++
++    def _share_guard_blocks(self, total_tokens: int) -> bool:
++        return (
++            self.chunked_share_capped
++            and total_tokens + self.chunked_share_guard_tokens
++            >= self.rem_total_tokens
++        )
++
+     @contextmanager
+     def _lock_node(self, last_node: TreeNode):
+         dec_lock_params = None
+@@ -1282,6 +1360,8 @@ class PrefillAdder:
+ 
+         if total_tokens >= self.rem_total_tokens:
+             return AddReqResult.NO_TOKEN
++        if self._share_guard_blocks(total_tokens):
++            return AddReqResult.SKIP
+ 
+         chunk_tokens_limit = self.rem_chunk_tokens
+         if self.is_hybrid_swa:
+@@ -1321,6 +1401,8 @@ class PrefillAdder:
+             # self.rem_total_tokens may decrease after the lock acquisition
+             if total_tokens >= self.rem_total_tokens:
+                 return AddReqResult.NO_TOKEN
++            if self._share_guard_blocks(total_tokens):
++                return AddReqResult.SKIP
+ 
+             if self.is_hybrid_swa:
+                 # self.rem_swa_tokens may decrease after the lock acquisition
+@@ -1424,6 +1506,11 @@ class PrefillAdder:
+                     storage_hit_len=req.storage_hit_length,
+                 )
+             else:
++                if self.chunked_share_capped and (
++                    has_chunked_req or self.new_chunked_req is not None
++                ):
++                    return AddReqResult.SKIP
++
+                 # Make sure at least one page is available
+                 trunc_len = chunk_tokens_limit // self.page_size * self.page_size
+ 
+diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
+index e586fd3..e98bd52 100644
+--- a/python/sglang/srt/managers/scheduler.py
++++ b/python/sglang/srt/managers/scheduler.py
+@@ -16,6 +16,7 @@
+ import dataclasses
+ import faulthandler
+ import logging
++import math
+ import os
+ import signal
+ import sys
+@@ -1237,6 +1238,21 @@ class Scheduler(
+         self.is_mixed_chunk = (
+             self.chunked_prefill_size is not None and get_schedule().enable_mixed_chunk
+         )
++        # Local (prefill-share / #41273): reserve chunk budget for short waiters
++        self.chunked_prefill_reserve_tokens = max(
++            0, get_int_env_var("SGLANG_CHUNKED_PREFILL_RESERVE_TOKENS", 0)
++        )
++        self._prefill_share_align_cache: Optional[int] = None
++        if self.chunked_prefill_reserve_tokens > 0:
++            if self.chunked_prefill_size is None:
++                self.chunked_prefill_reserve_tokens = 0
++            else:
++                logger.info(
++                    "prefill-share: reserving up to %d of %d chunk tokens for "
++                    "waiting requests while a chunked prefill is in flight",
++                    self.chunked_prefill_reserve_tokens,
++                    self.chunked_prefill_size,
++                )
+ 
+         # Init the dynamic chunking predictor for PP
+         self.enable_dynamic_chunking = (
+@@ -3390,6 +3406,45 @@ class Scheduler(
+ 
+         return NextBatchPlan(batch_to_run=ret, running_batch=running_batch)
+ 
++    def _prefill_share_align(self) -> int:
++        if self._prefill_share_align_cache is None:
++            align = max(1, int(self.page_size))
++            if self.tree_cache is not None and self.tree_cache.supports_mamba():
++                try:
++                    from sglang.srt.runtime_context import mamba_checkpoint_grid
++
++                    align = math.lcm(
++                        align, int(mamba_checkpoint_grid(self.tree_cache.page_size))
++                    )
++                except Exception:
++                    align = math.lcm(align, 256)
++            self._prefill_share_align_cache = align
++        return self._prefill_share_align_cache
++
++    def _prefill_share_cap(
++        self, rem_chunk_tokens: Optional[int], running_bs: int
++    ) -> Optional[int]:
++        reserve = self.chunked_prefill_reserve_tokens
++        if (
++            reserve <= 0
++            or rem_chunk_tokens is None
++            or len(self.waiting_queue) == 0
++            or self.dllm_config is not None
++            or self.is_hybrid_swa
++            or self.enable_dynamic_chunking
++            or self.ps.pp_size > 1
++            or self.disaggregation_mode != DisaggregationMode.NULL
++            or self.enable_priority_preemption
++            or getattr(self.tree_cache, "disable", True)
++            or self.get_num_allocatable_reqs(running_bs) <= 1
++        ):
++            return None
++        align = self._prefill_share_align()
++        cap = max(align, (rem_chunk_tokens - reserve) // align * align)
++        if cap >= rem_chunk_tokens:
++            return None
++        return cap
++
+     def _mamba_admission_ok(self, req, can_run_list) -> bool:
+         """Local fix: admit only if the static mamba pool can cover every slot the
+         batch will still allocate (working state + first ping-pong buffer), else the
+@@ -3519,7 +3574,12 @@ class Scheduler(
+ 
+         if self.chunked_req is not None:
+             self.chunked_req.init_next_round_input()
+-            self.chunked_req = adder.add_chunked_req(self.chunked_req)
++            share_cap = self._prefill_share_cap(adder.rem_chunk_tokens, running_bs)
++            self.chunked_req = adder.add_chunked_req(
++                self.chunked_req,
++                share_cap=share_cap,
++                share_align=self._prefill_share_align() if share_cap else 1,
++            )
+ 
+         if self.enable_lora:
+             running_loras = {
+@@ -3630,8 +3690,13 @@ class Scheduler(
+                             req.mamba_pool_idx.unsqueeze(-1)
+                         )
+                         req.mamba_pool_idx = None
++                if res == AddReqResult.SKIP:
++                    continue
+                 break
+ 
++        if self.chunked_req is not None:
++            self.chunked_req = adder.top_up_chunked_req(self.chunked_req)
++
+         # Update waiting queue
+         can_run_list: List[Req] = adder.can_run_list
+         if len(can_run_list) == 0:
+diff --git a/python/sglang/srt/model_executor/forward_batch_info.py b/python/sglang/srt/model_executor/forward_batch_info.py
+index 01ab1e9..b6b7ce5 100644
+--- a/python/sglang/srt/model_executor/forward_batch_info.py
++++ b/python/sglang/srt/model_executor/forward_batch_info.py
+@@ -416,6 +416,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
+     mamba_track_mask: Optional[torch.Tensor] = None  # shape: [b], bool
+     # The seqlens to track mamba state if masked, prefill only.
+     mamba_track_seqlens: Optional[torch.Tensor] = None  # shape: [b], int64
++    mamba_track_mask_cpu: Optional[List[bool]] = None
++    mamba_track_seqlens_cpu: Optional[List[int]] = None
+     # Deferred mamba init ops: COW pairs and clear indices (performed on forward stream)
+     mamba_cow_src_indices: Optional[torch.Tensor] = None
+     mamba_cow_dst_indices: Optional[torch.Tensor] = None
+@@ -787,6 +789,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
+             mamba_track_indices=batch.mamba_track_indices,
+             mamba_track_mask=batch.mamba_track_mask,
+             mamba_track_seqlens=batch.mamba_track_seqlens,
++            mamba_track_mask_cpu=getattr(batch, "mamba_track_mask_cpu", None),
++            mamba_track_seqlens_cpu=getattr(batch, "mamba_track_seqlens_cpu", None),
+             mamba_cow_src_indices=batch.mamba_cow_src_indices,
+             mamba_cow_dst_indices=batch.mamba_cow_dst_indices,
+             mamba_clear_indices=batch.mamba_clear_indices,
+@@ -1567,6 +1571,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
+             self.mamba_track_seqlens = self._pad_tensor_to_size(
+                 self.mamba_track_seqlens, bs
+             )
++            self.mamba_track_mask_cpu = None
++            self.mamba_track_seqlens_cpu = None
+ 
+         if self.mrope_positions is not None:
+             self.mrope_positions = torch.cat(
+diff --git a/python/sglang/srt/model_executor/model_runner.py b/python/sglang/srt/model_executor/model_runner.py
+index 2ef1418..9cfa20d 100644
+--- a/python/sglang/srt/model_executor/model_runner.py
++++ b/python/sglang/srt/model_executor/model_runner.py
+@@ -1016,6 +1016,21 @@ class ModelRunner:
+         )
+ 
+     def init_cuda_graphs(self, capture_decode_cuda_graph: bool = True):
++        # Local patch (2026-12-03, SGLang #50306): prewarm all 4 GDN prefill variants before capture
++        import os as _qwen_os
++
++        if _qwen_os.environ.get("QWEN_GDN_PREWARM", "0").lower() in ("1", "true", "yes", "on"):
++            try:
++                from sglang.srt.layers.attention.linear.gdn_backend import (
++                    prewarm_gdn_prefill_kernels,
++                )
++
++                prewarm_gdn_prefill_kernels(
++                    attn_backend=self.attn_backend, model=self.model, model_runner=self
++                )
++            except Exception as e:
++                logger.warning("QWEN_GDN_PREWARM skipped due to error: %s", e)
++
+         capture = capture_cuda_graphs(
+             model_runner=self, capture_decode_cuda_graph=capture_decode_cuda_graph
+         )
+diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
+index ebde0d5..1d63c48 100644
+--- a/python/sglang/srt/models/qwen4_exp.py
++++ b/python/sglang/srt/models/qwen4_exp.py
+@@ -103,6 +103,7 @@ class _PLEBatch(msgspec.Struct, frozen=True):
+     token_offsets: torch.Tensor
+     valid_tokens: torch.Tensor
+     state_indices: torch.Tensor
++    query_start_loc: Optional[torch.Tensor]
+     ngram_context: Optional[torch.Tensor]
+     ngram_eos_token_id: Optional[int]
+ 
+@@ -141,6 +142,7 @@ def _prepare_ple_batch(
+     processed_tokens = _get_processed_token_count(forward_batch, physical_tokens)
+     tokens = input_ids[:processed_tokens]
+     positions = torch.arange(processed_tokens, device=tokens.device, dtype=torch.long)
++    packed_query_start_loc = None
+ 
+     if mode.is_target_verify():
+         assert forward_batch.spec_info is not None
+@@ -190,6 +192,8 @@ def _prepare_ple_batch(
+         query_start_loc = torch.cat(
+             [lengths.new_zeros(1), torch.cumsum(lengths, dim=0)]
+         )
++        if mode in (ForwardMode.EXTEND, ForwardMode.MIXED):
++            packed_query_start_loc = query_start_loc
+         sequence_count = lengths.shape[0]
+         req_indices = torch.searchsorted(query_start_loc, positions, right=True) - 1
+         if processed_tokens:
+@@ -270,6 +274,7 @@ def _prepare_ple_batch(
+         token_offsets=token_offsets,
+         valid_tokens=valid_tokens,
+         state_indices=state_indices,
++        query_start_loc=packed_query_start_loc,
+         ngram_context=ngram_context,
+         ngram_eos_token_id=ngram_eos_token_id,
+     )
+@@ -1108,6 +1113,34 @@ class Qwen4ExpPLELayer(nn.Module):
+         pool = get_req_to_token_pool()
+         conv_state = pool.short_conv_layer_cache(self.layer_id)
+ 
++        # Local patch (2026-12-03, SGLang #43032, QWEN_PREFILL_PLE_PACKED=1):
++        # Packed varlen PLE prefill conv (avoids multi-GiB padding & 5.7x-15.9x faster).
++        if (
++            batch.query_start_loc is not None
++            and batch.mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
++            and x.is_cuda
++        ):
++            from sglang.kernels.ops.mamba.qwen4_short_conv import (
++                can_fuse_qwen4_varlen_conv,
++                fused_qwen4_varlen_conv,
++            )
++
++            w_conv = self.conv1d.weight.to(dtype=x.dtype)
++            if can_fuse_qwen4_varlen_conv(
++                x, w_conv, conv_state, batch.state_indices,
++                batch.query_start_loc, batch.req_indices, batch.token_offsets,
++                self.short_conv_dilation,
++            ):
++                track = _ple_track_targets(forward_batch, batch)
++                track_indices, track_offsets = track if track is not None else (None, None)
++                conv_output = fused_qwen4_varlen_conv(
++                    x, w_conv, conv_state, batch.state_indices,
++                    batch.query_start_loc, batch.req_indices, batch.token_offsets,
++                    self.short_conv_dilation,
++                    track_indices=track_indices, track_offsets=track_offsets,
++                )
++                return F.silu(conv_output)
++
+         if batch.use_decode_fast_path:
+             # Preserve the native depthwise-convolution and SiLU implementations;
+             # only remove decode identities around them.  With row_width=1 the

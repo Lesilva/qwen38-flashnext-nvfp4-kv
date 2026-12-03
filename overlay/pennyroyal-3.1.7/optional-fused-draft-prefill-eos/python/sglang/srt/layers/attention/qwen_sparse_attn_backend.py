@@ -11,7 +11,7 @@ import math
 import os
 from copy import copy
 from functools import lru_cache
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import msgspec
 import torch
@@ -162,6 +162,29 @@ def _acquire_trtllm_workspace(shareable: bool, device) -> torch.Tensor:
         workspace = _new_trtllm_workspace(device)
         _TRTLLM_SHARED_WORKSPACES[slot] = workspace
     return workspace
+
+
+def _extend_token_to_batch_idx(
+    extend_seq_lens: torch.Tensor,
+    extend_seq_lens_cpu: Optional[List[int]],
+    batch_size: int,
+    device,
+) -> torch.Tensor:
+    """SGLang #50622: repeat_interleave(arange(batch_size), extend_seq_lens), sized from host lens
+    when they line up; avoids GPU->CPU stream sync during prefill/draft-extend."""
+    output_size = None
+    if (
+        extend_seq_lens_cpu is not None
+        and len(extend_seq_lens_cpu) == batch_size
+        and extend_seq_lens.dim() == 1
+        and extend_seq_lens.shape[0] == batch_size
+    ):
+        output_size = sum(int(x) for x in extend_seq_lens_cpu)
+    return torch.repeat_interleave(
+        torch.arange(batch_size, device=device, dtype=torch.int32),
+        extend_seq_lens.to(torch.long),
+        output_size=output_size,
+    )
 
 
 @lru_cache(maxsize=1)
@@ -392,6 +415,8 @@ class QwenSparseAttnBackend(AttentionBackend):
             Tuple[int, int, torch.dtype, torch.device],
             Tuple[torch.Tensor, torch.Tensor],
         ] = {}
+        # SGLang #53163: keep CUDA-graph-captured scratch alive if a larger eager batch replaces _fa2_scratch
+        self._fa2_graph_scratch: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
         self._qsa_prefill_compressed_scratch: Dict[
             Tuple[int, int, torch.dtype, torch.device], torch.Tensor
         ] = {}
@@ -969,13 +994,11 @@ class QwenSparseAttnBackend(AttentionBackend):
                 extend_seq_lens = forward_batch.extend_seq_lens
                 if extend_seq_lens is None:
                     raise ValueError("QSA extend metadata requires extend_seq_lens")
-                token_to_batch_idx = torch.repeat_interleave(
-                    torch.arange(
-                        batch_size,
-                        device=sequence_lengths.device,
-                        dtype=torch.int32,
-                    ),
-                    extend_seq_lens.to(torch.long),
+                token_to_batch_idx = _extend_token_to_batch_idx(
+                    extend_seq_lens=extend_seq_lens,
+                    extend_seq_lens_cpu=getattr(forward_batch, "extend_seq_lens_cpu", None),
+                    batch_size=batch_size,
+                    device=sequence_lengths.device,
                 )
                 # DP MAX_LEN pseudo-extend pads token rows after the real
                 # extend rows; the extra rows are trimmed downstream, but the
@@ -1695,17 +1718,20 @@ class QwenSparseAttnBackend(AttentionBackend):
         if metadata.req_pool_indices is None or metadata.req_pool_indices.numel() == 0:
             return
         state = self._mtp_shared_sparse_indices
-        row_to_req = metadata.get_token_to_batch_idx().long()
-        row_req_pool_indices = metadata.req_pool_indices[
-            row_to_req[: topk_indices.shape[0]]
-        ]
-        is_last = torch.ones_like(row_req_pool_indices, dtype=torch.bool)
-        if row_req_pool_indices.numel() > 1:
-            is_last[:-1] = row_req_pool_indices[:-1] != row_req_pool_indices[1:]
-        anchor_rows = is_last.nonzero().flatten()
-        req_rows = row_req_pool_indices[anchor_rows]
+        num_rows = topk_indices.shape[0]
+        row_to_req = metadata.get_token_to_batch_idx()[:num_rows].long()
+        # SGLang #50622: scatter-max avoids nonzero() stream sync
+        last_row = torch.full_like(metadata.req_pool_indices, -1, dtype=torch.long)
+        rows = torch.arange(row_to_req.numel(), device=row_to_req.device)
+        last_row.scatter_reduce_(0, row_to_req, rows, "amax")
+        anchor_rows = last_row.clamp(min=0)
+        req_rows = torch.where(
+            last_row >= 0, metadata.req_pool_indices.long(), state.trash_row
+        )
         captured_lens = metadata.get_seqlens_expanded()[anchor_rows]
-        state.capture(topk_indices[anchor_rows], req_rows, captured_lens, layer_id)
+        state.capture(
+            topk_indices.index_select(0, anchor_rows), req_rows, captured_lens, layer_id
+        )
 
     @staticmethod
     def _capture_extend_seq_lens(forward_batch) -> torch.Tensor:
@@ -1986,6 +2012,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         head_dim: int,
         dtype: torch.dtype,
         device: torch.device,
+        in_graph: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         key = (num_kv_heads, head_dim, dtype, device)
         buffers = self._fa2_scratch.get(key)
@@ -1998,6 +2025,8 @@ class QwenSparseAttnBackend(AttentionBackend):
                 torch.zeros(shape, dtype=dtype, device=device),
             )
             self._fa2_scratch[key] = buffers
+        if in_graph:
+            self._fa2_graph_scratch[buffers[0].data_ptr()] = buffers
         return buffers[0][:capacity], buffers[1][:capacity]
 
     def _get_qsa_prefill_compressed_scratch(
@@ -2101,6 +2130,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             head_dim,
             scratch_dtype,
             device,
+            in_graph=metadata.is_cuda_graph,
         )
         row_req = (
             metadata.row_req_pool_indices
@@ -2248,6 +2278,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             k_buffer.shape[2],
             k_buffer.dtype,
             k_buffer.device,
+            in_graph=metadata.is_cuda_graph,
         )
         qwen_sparse_kv_extraction_compact_triton(
             k_buffer,

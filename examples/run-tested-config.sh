@@ -64,6 +64,8 @@ docker run -d --name qwen38-nvfp4-kv \
 #   (QWEN_P_MQA_FUSED=1 QWEN_A_MQA_DEC_GRP=1 QWEN_A_FAST_CHAT=1 QWEN_A_GDN_PREFILL=1
 #   QWEN_B_BLOCK_VERIFY=1 + --speculative-use-rejection-sampling), optional-fused-draft-prefill-eos
 #   (QWEN_D3_FUSED_DRAFT_SAMPLE=1 QWEN_P1_SPARSE_GQA_OPT=1 QWEN_P2_GDN_6IN1=1
-#   QWEN_S_REASONING_EOS_GUARD=1), and extras/qfuse (QFUSE=on QFUSE_KERNELS=moe QFUSE_MOE_MAX_T=12
-#   PYTHONPATH=/opt/qfuse/boot); with 96 GB VRAM + 1.5M KV pool and the 71 GiB checkpoint,
-#   startup free VRAM is ~3.2 GiB. Note: --health-cmd overrides Pennyroyal 3.1.7's default :8000 probe.
+#   QWEN_S_REASONING_EOS_GUARD=1 + SGLang #50622/#53163 & Penny #176), and extras/qfuse
+#   (QFUSE=on QFUSE_KERNELS=moe QFUSE_MOE_MAX_T=8 QFUSE_MOE_TC=1 QFUSE_MOE_TC_MIN_T=9
+#   QFUSE_MOE_TC_MAX_T=64 PYTHONPATH=/opt/qfuse/boot); with 96 GB VRAM + 1.5M KV pool and the
+#   71 GiB checkpoint, startup free VRAM is ~4.1 GiB (4,115 MiB). Note: --health-cmd overrides
+#   Pennyroyal 3.1.7's default :8000 probe.

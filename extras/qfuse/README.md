@@ -2,7 +2,9 @@
 
 Out-of-tree fused decode kernels for Qwen3.8 Flash-Next on Pennyroyal 3.1.5 / 3.1.7 (RTX PRO 6000, SM120), plus the loader that lets them survive Pennyroyal upgrades without file merges.
 
-**Status: `moe` is in production since 2026-11-29 (upgraded to D2 `QFUSE_MOE_MAX_T=12` on Pennyroyal 3.1.7 on 2026-12-01)** (`QFUSE_KERNELS=moe`, `QFUSE_MOE_MAX_T=12`). On 2026-11-14 alone (`−4.1%` C1, `1.007` across 32 cases), `moe` was below the 5% whole-benchmark adoption bar. Re-evaluated on 2026-11-25 with a full KLD measurement (`0.0377 -> 0.0361`, paired diff `−0.0017 ± 0.0022`, 95% CI spans 0; all 49 FP4 MoE layers verified: 48 target + 1 MTP draft) and served on 2026-11-29 together with the three zero-cost env flags and `optional-qsa-mqa-fused`: single-stream step time dropped from `9.95 ms` to `9.22 ms` and C1 decode benchmark improved **+11.7%** (32-case geomean **1.036**; see [docs/results.md §11](../../docs/results.md)). On 2026-12-01, `qf_moe.cu` was templated for `MAXT ∈ {8, 16}` (`QFUSE_MOE_MAX_T`, default `8`): on real 512-expert serving, **`QFUSE_MOE_MAX_T=12`** extends `qf_moe` to C3 (`M=12`, **+5.5% to +10.3%**) while keeping C4 (`M=16`, ~137 unique experts/step) on CUTLASS without regression (`QFUSE_MOE_MAX_T=16` regressed C4 by −9.8% to −14.4%; see [docs/results.md §13](../../docs/results.md)). `ba` and `gate` stay off by default.
+**Status: `moe` is in production since 2026-11-29 (upgraded on 2026-12-02 to hybrid `qf_moe<8>` + SM120 Native FP4 Tensor-Core `qf_moe_tc` on Pennyroyal 3.1.7)** (`QFUSE_KERNELS=moe`, `QFUSE_MOE_MAX_T=8`, `QFUSE_MOE_TC=1`, `QFUSE_MOE_TC_MIN_T=9`, `QFUSE_MOE_TC_MAX_T=64`).
+- `T = 1..8` (C1–C2): runs the 2-kernel fused `qf_moe.cu` (`MAXT=8`), fastest for small batches.
+- `T = 9..64` (C3–C16): runs **`qf_moe_tc.cu`** (adapted from NVIDIA's SGLang `#53370` SM120 `mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64` hardware FP4 Tensor-Core grouped GEMM for `E=512, H=2560, I=640, top_k=10` with row-major 100 KB activation scales, single-CTA `O(1)` `tile_desc`, `kMaxRows=8`, `8 warps / kTileM=128`, `L2::256B`, and 6-kernel PDL chaining). **`qf_moe_tc` is 100.0% bit-for-bit identical (`rel_l2 = 0.000000`, `torch.equal == True`) to FlashInfer CUTLASS**, runs **1.15×–1.20× faster than CUTLASS on 192 MB L2-flushed cold HBM**, and reduces startup VRAM usage by **+888 MiB** (`3,227 → 4,115 MiB` free) by avoiding CUTLASS's decode workspaces across C3–C16 CUDA graphs. Both paths are verified on all 49 FP4 MoE layers on first non-capturing call before CUDA graph capture (`moe.verified=49, moe.tc_verified=49, rejected=0`). See [docs/results.md §14](../../docs/results.md). `ba` and `gate` stay off by default.
 
 ## Measured (2026-11-14, same-window A/B, 350 W cap)
 
@@ -65,7 +67,9 @@ docker run ... \
 |---|---|
 | `QFUSE` | `off` (default), `on`, `selftest` (always return the original result; run the fused path beside it outside graph capture and record the error; use with `--disable-cuda-graph`) |
 | `QFUSE_KERNELS` | comma list of `moe`, `ba`, `gate`; default `moe` |
-| `QFUSE_MOE_MAX_T` | max decode rows handled by `qf_moe` (`8`–`16`, default `8`). Set `12` on 512-expert Qwen3.8 Flash-Next (covers C1–C3 with NEXTN 4-token verify while leaving C4 `M=16` on CUTLASS) |
+| `QFUSE_MOE_MAX_T` | max decode rows handled by `qf_moe.cu` (`8`–`16`, default `8`). Keep `8` when `QFUSE_MOE_TC=1` (covers C1–C2); set `12` if running without `qf_moe_tc` |
+| `QFUSE_MOE_TC` | `1` (default) enables `qf_moe_tc.cu` (SM120 native FP4 Tensor-Core grouped MoE, bit-exact to CUTLASS) for `QFUSE_MOE_TC_MIN_T..QFUSE_MOE_TC_MAX_T` |
+| `QFUSE_MOE_TC_MIN_T` / `QFUSE_MOE_TC_MAX_T` | token range for `qf_moe_tc.cu` (default `9`..`64`, covering C3–C16 with NEXTN 4-token verify) |
 | `QFUSE_MOE_SPLIT` | `1` splits prefill-sized MoE calls (`>MAX_T` rows) into `MAX_T`-row `qf_moe` slices with a 4-vs-`MAX_T`-row bit-exact self-check; for offline KLD measurement only, never enable in serving |
 | `QFUSE_OUT` | directory for `qfuse.log` and `state-<pid>.json` (counters, contract results, selftest statistics) |
 | `QFUSE_STRICT` | `1` raises on a contract mismatch instead of disabling the kernel |

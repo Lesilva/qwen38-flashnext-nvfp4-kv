@@ -352,3 +352,43 @@ Rebased the complete overlay stack onto **Pennyroyal 3.1.7** (`ghcr.io/jpezzulli
 | Anthropic `/v1/messages` (`thinking` + `display:"updates"`) | N/A | **HTTP 200 (`['thinking', 'text']`)** | native 3.1.7 |
 
 Startup free VRAM on the promoted container: **3,227 MiB** (350 W compliant; `qfuse` `moe.verified=49, moe.rejected=0, moe.fast_wide>0`; Docker `--health-cmd` pointed to `:30000/health` to override 3.1.7's default `:8000` probe).
+
+## 14. SM120 Native FP4 Tensor-Core MoE (`qf_moe_tc`) + Track R1 (`#50622`/`#53163`/`#176`, production since 2026-12-02)
+
+Extended `extras/qfuse` with **`qf_moe_tc.cu`** — a persistent SM120 hardware block-scaled FP4 Tensor-Core grouped MoE (`mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64`) adapted from NVIDIA's SGLang `#53370` for standard ModelOpt NVFP4 (`E=512, H=2560, I=640, top_k=10, T=1..64`) — and backported three upstream correctness/sync fixes (`#50622`, `#53163`, Penny `#176` / SGLang `#50449`) into `pennyroyal-3.1.7` `optional-fused-draft-prefill-eos` (`0005`).
+
+### Stage 1 offline SM120 verification (`192 MB L2-Flush` cold HBM)
+
+- **Bit-exactness:** Across `T = 1..64`, random per-expert `a1_gs/a2_gs/g1_alpha/g2_alpha`, scalar global scales, hot-expert multi-tile stress (`64` tokens hitting the same 10 experts), and `-1`/`512` CUDA-graph padded expert IDs, `qf_moe_tc` is **100.0% bit-for-bit identical (`rel_l2 = 0.000000`, `max_abs = 0.00000`, `torch.equal == True`)** to FlashInfer CUTLASS (zero rounding drift / zero KLD shift).
+- **L2-cold HBM kernel latency (192 MB L2 flush before every CUDA-graph replay, `E=512, H=2560, I=640, top_k=10`):**
+
+| `T` (Streams) | FlashInfer CUTLASS | `qf_moe` | `qf_moe_tc` (8w L2) | Hybrid Winner | 49L Saving / Step |
+|---|---:|---:|---:|---|---:|
+| `T=1` | 59.4 µs | **32.7 µs** | 34.8 µs | `qf_moe<8>` | — |
+| `T=4` (C1) | 129.0 µs | **92.2 µs** | 100.4 µs | `qf_moe<8>` | — |
+| `T=8` (C2) | 182.3 µs | **141.3 µs** | 145.4 µs | `qf_moe<8>` | — |
+| `T=12` (C3) | 229.4 µs | 192.5 µs | **188.4 µs** | **`qf_moe_tc`** | **+0.20 ms** (1.22× vs CUTLASS) |
+| `T=16` (C4) | 309.2 µs | *(CUTLASS)* | **260.1 µs** | **`qf_moe_tc`** | **+2.41 ms** (1.19×) |
+| `T=24` (C6) | 391.2 µs | *(CUTLASS)* | **329.7 µs** | **`qf_moe_tc`** | **+3.01 ms** (1.19×) |
+| `T=32` (C8) | 485.4 µs | *(CUTLASS)* | **405.5 µs** | **`qf_moe_tc`** | **+3.91 ms** (1.20×) |
+| `T=48` (C12) | 603.9 µs | *(CUTLASS)* | **516.1 µs** | **`qf_moe_tc`** | **+4.30 ms** (1.17×) |
+| `T=64` (C16) | 694.3 µs | *(CUTLASS)* | **604.2 µs** | **`qf_moe_tc`** | **+4.42 ms** (1.15×) |
+
+- **Hybrid dispatch:** `T = 1..8` stays on `qf_moe<8>`; `T = 9..64` uses `qf_moe_tc` (`QFUSE_MOE_MAX_T=8 QFUSE_MOE_TC=1 QFUSE_MOE_TC_MIN_T=9 QFUSE_MOE_TC_MAX_T=64`); `T > 64` stays on CUTLASS. Both paths self-verify on all 49 layers at startup before CUDA graph capture (`moe.verified=49, moe.tc_verified=49, rejected=0`).
+- **Track R1 (`tests/test_r1_fixes.py`, 4/4 PASS):** SGLang `#50622` (`_extend_token_to_batch_idx` + `scatter_reduce_("amax")` in `capture_mtp_sparse_indices`, verified zero-sync under `torch.cuda.set_sync_debug_mode("error")`), SGLang `#53163` (`_fa2_graph_scratch` pin), and Penny `#176` / SGLang `#50449` (`_json_safe_value` in `qwen3_coder_detector.py`, 7/7 crash/invalid-JSON cases pass in one-shot & streaming).
+
+### Stage 2 served A/B on 1× RTX PRO 6000 (350 W, vs 2026-12-01 production)
+
+| Workload | 2026-12-01 Prod | 2026-12-02 Prod (`qf_moe_tc` + R1) | Delta |
+|---|---:|---:|---:|
+| `T=0.0` C1 | 313.9 tok/s (`314.3/req`) | **314.8 tok/s** (`315.3/req`) | **+0.3%** (parity) |
+| `T=0.0` C3 (`M=12`) | 574.1 tok/s (`197.6/req`) | **608.9 tok/s** (`214.9/req`) | **+6.1%** (+8.8%/req) |
+| `T=0.0` C4 (`M=16`) | 705.8 tok/s (`180.9/req`) | **737.4 tok/s** (`193.9/req`) | **+4.5%** (+7.2%/req) |
+| `T=0.0` C6 (`M=24`) | 957.3 tok/s (`163.5/req`) | **981.5 tok/s** (`168.9/req`) | **+2.5%** (+3.3%/req) |
+| `T=0.0` C8 (`M=32`) | 1,119.0 tok/s (`144.6/req`) | **1,150.0 tok/s** (`147.3/req`) | **+2.8%** (+1.9%/req) |
+| `T=0.0` C12 (`M=48`) | wall `2.59 s` | **wall `2.46 s`** | **-5.0% wall** |
+| `T=0.0` C16 (`M=64`) | 1,583.1 tok/s (`2.83 s`) | **1,661.8 tok/s** (`2.64 s`) | **+5.0%** (wall **-6.7%**) |
+| `T=0.7, top_p=0.95` C3 | 569.6 tok/s (`1.48 s`) | **623.7 tok/s** (`1.36 s`) | **+9.5%** (wall **-8.1%**) |
+| 106–111K cold decode | 311.7 tok/s | **348.3 tok/s** | **+11.7%** |
+| 386K needle (`386,100 tok`) | — | **PASS (`35.50 s` = `10,878 tok/s`, dec `328.3 tok/s`)** | exact hit |
+| Startup free VRAM | 3,227 MiB | **4,115 MiB** (`3,357 MiB` after 386K + C16 burst) | **+888 MiB** |
